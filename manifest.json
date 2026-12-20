@@ -3,7 +3,7 @@
     "display_name": "API 地址切换",
     "description": "保存主聊天的多个 API 地址和 KEY 并一键切换，支持在编辑条目时拉取并保存模型；只改地址和 KEY 不改预设，切换预设后自动恢复。适配桌面端与移动端。",
     "author": "api-url-switcher contributors",
-    "version": "1.2.0",
+    "version": "1.2.1",
     "loading_order": 100,
     "requires": [],
     "optional": [],

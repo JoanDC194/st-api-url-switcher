@@ -542,12 +542,14 @@ async function fetchModelsForEntry(ctx, entry) {
         if (oai && oai.custom_include_headers !== undefined) {
             body.custom_include_headers = oai.custom_include_headers;
         }
-        if (entry.secretId) {
-            body.secret_id = entry.secretId;
+        if (!entry.secretId) {
+            throw new Error('该条目未绑定 KEY，请先填写 API Key 后再拉取模型');
         }
+        body.secret_id = entry.secretId;
     } else {
         body.reverse_proxy = entry.url;
-        body.proxy_password = entry.apiKey || (typeof oai?.proxy_password === 'string' ? oai.proxy_password : '');
+        // 不使用酒馆当前生效的 Proxy Password，未绑定时按空 KEY 请求该条目自己的地址
+        body.proxy_password = entry.apiKey || '';
     }
 
     let previousActiveId = null;
@@ -1215,6 +1217,15 @@ async function onFetchModelsClick() {
 
     const keyValue = String(keyInput?.value ?? '').trim();
     const clearKey = !!clearKeyInput?.checked;
+    const hasBoundCustomSecret = nextField === 'custom_url'
+        && !clearKey
+        && !!existing.secretId
+        && (!existing.field || existing.field === 'custom_url');
+    if (nextField === 'custom_url' && !keyValue && !hasBoundCustomSecret) {
+        setModelNote('未绑定 KEY 时不会使用酒馆当前生效的 KEY。');
+        showFormError('该条目未绑定 KEY，请先在 API Key 栏填写该地址的 KEY 再拉取模型。');
+        return;
+    }
     const name = (nameInput?.value ?? '').trim().slice(0, 40) || existing.name;
     const requestSeq = ++formFetchSeq;
     const requestEditingId = editingId;
@@ -1690,7 +1701,7 @@ function renderList(state, target, mainApi) {
             : '未绑定 KEY';
         keyTag.title = keyBound
             ? '切换地址时会同时切换绑定的 KEY'
-            : '当前条目未绑定 KEY，切换时不会改动酒馆里的 KEY';
+            : '当前条目未绑定 KEY；拉取模型前需在编辑里填写 KEY，切换地址时不会改动酒馆里的 KEY';
         metaLine.appendChild(keyTag);
 
         const models = Array.isArray(entry.models) ? entry.models : [];
