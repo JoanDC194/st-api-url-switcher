@@ -21,7 +21,9 @@ const PROXY_PASSWORD_SELECTORS = ['#openai_proxy_password', '#openai_proxy_acces
 
 let initialized = false;
 let isApplying = false;
-const fetchingModelIds = new Set();
+let formModels = [];
+let formModelFetching = false;
+let formFetchSeq = 0;
 let restoreTimer = null;
 let refreshTimer = null;
 let wandRetryTimer = null;
@@ -243,6 +245,9 @@ function normalizeEntry(raw) {
                 .map(model => model.trim()),
         )).sort((a, b) => a.localeCompare(b));
     }
+    if (typeof raw.model === 'string' && raw.model.trim()) {
+        entry.model = raw.model.trim();
+    }
     if (typeof raw.modelsFetchedAt === 'number' && Number.isFinite(raw.modelsFetchedAt)) {
         entry.modelsFetchedAt = raw.modelsFetchedAt;
     }
@@ -328,6 +333,17 @@ function entryHasBoundKey(entry) {
     return !!(entry && (entry.apiKey || entry.secretId));
 }
 
+function getEntryModelName(entry) {
+    if (!entry) {
+        return '';
+    }
+    const models = Array.isArray(entry.models) ? entry.models : [];
+    if (typeof entry.model === 'string' && entry.model.trim()) {
+        return entry.model.trim();
+    }
+    return models[0] || '';
+}
+
 async function readCustomSecretState(ctx) {
     try {
         const response = await fetch('/api/secrets/read', {
@@ -375,6 +391,21 @@ async function rotateCustomSecret(ctx, id) {
     }
 }
 
+async function deleteCustomSecret(ctx, id) {
+    if (!id) {
+        return;
+    }
+    try {
+        await fetch('/api/secrets/delete', {
+            method: 'POST',
+            headers: getApiRequestHeaders(ctx),
+            body: JSON.stringify({ key: CUSTOM_SECRET_KEY, id }),
+        });
+    } catch (error) {
+        console.warn(`[${MODULE_NAME}] 删除临时 KEY 失败`, error);
+    }
+}
+
 async function deleteInactiveCustomSecret(ctx, id) {
     if (!id) {
         return;
@@ -386,11 +417,7 @@ async function deleteInactiveCustomSecret(ctx, id) {
         if (!secret || secret.active) {
             return;
         }
-        await fetch('/api/secrets/delete', {
-            method: 'POST',
-            headers: getApiRequestHeaders(ctx),
-            body: JSON.stringify({ key: CUSTOM_SECRET_KEY, id }),
-        });
+        await deleteCustomSecret(ctx, id);
     } catch (error) {
         console.warn(`[${MODULE_NAME}] 清理旧 KEY 失败`, error);
     }
@@ -810,11 +837,23 @@ function ensurePanel() {
                     <div class="st-uas-field">
                         <label class="st-uas-field-label" for="st-uas-key-input">API Key（可选，绑定到该地址）</label>
                         <input type="password" id="st-uas-key-input" class="st-uas-input" autocomplete="new-password" autocapitalize="off" spellcheck="false" placeholder="留空表示不新增绑定">
-                        <div class="st-uas-field-note" id="st-uas-key-note">留空表示不绑定 KEY；保存后可在条目上拉取并保存模型。</div>
+                        <div class="st-uas-field-note" id="st-uas-key-note">留空表示不绑定 KEY；编辑条目时可以拉取并保存模型。</div>
                         <label class="st-uas-clear-key" id="st-uas-clear-key-row" hidden>
                             <input type="checkbox" id="st-uas-clear-key">
                             <span>清除已绑定的 KEY</span>
                         </label>
+                    </div>
+                    <div class="st-uas-field" id="st-uas-model-field" hidden>
+                        <label class="st-uas-field-label" for="st-uas-model-select">模型</label>
+                        <div class="st-uas-model-row">
+                            <select id="st-uas-model-select" class="st-uas-input st-uas-select" disabled>
+                                <option value="">尚未拉取模型</option>
+                            </select>
+                            <button type="button" class="st-uas-btn" id="st-uas-fetch-models">
+                                <i class="fa-solid fa-download" aria-hidden="true"></i><span>拉取模型</span>
+                            </button>
+                        </div>
+                        <div class="st-uas-field-note" id="st-uas-model-note">使用当前地址和 KEY 拉取，模型列表会保存在该条目中。</div>
                     </div>
                     <div class="st-uas-form-error" id="st-uas-form-error" hidden></div>
                     <div class="st-uas-form-actions">
@@ -840,6 +879,7 @@ function ensurePanel() {
     const addNewButton = $id('st-uas-add-new');
     const form = $id('st-uas-form');
     const formCancel = $id('st-uas-form-cancel');
+    const fetchModelsButton = $id('st-uas-fetch-models');
     const list = $id('st-uas-list');
 
     overlay.addEventListener('click', event => {
@@ -895,6 +935,7 @@ function ensurePanel() {
 
     form?.addEventListener('submit', onSubmitForm);
     formCancel?.addEventListener('click', closeForm);
+    fetchModelsButton?.addEventListener('click', onFetchModelsClick);
     list?.addEventListener('click', onListClick);
 
     return overlay;
@@ -955,6 +996,7 @@ function openForm(mode, data = {}) {
     const keyNote = document.getElementById('st-uas-key-note');
     const clearKeyRow = document.getElementById('st-uas-clear-key-row');
     const clearKeyInput = document.getElementById('st-uas-clear-key');
+    const modelField = document.getElementById('st-uas-model-field');
     const errorEl = document.getElementById('st-uas-form-error');
     const saveButton = document.getElementById('st-uas-form-save');
     if (!form || !nameInput || !urlInput) {
@@ -963,6 +1005,9 @@ function openForm(mode, data = {}) {
 
     formMode = mode;
     editingId = mode === 'edit' ? (data.id ?? null) : null;
+    formFetchSeq++;
+    formModelFetching = false;
+    formModels = mode === 'edit' && Array.isArray(data.models) ? data.models.slice() : [];
     nameInput.value = data.name ?? '';
     urlInput.value = data.url ?? '';
     if (keyInput) {
@@ -979,9 +1024,15 @@ function openForm(mode, data = {}) {
         if (hasBoundKey) {
             keyNote.textContent = `当前已绑定 KEY${data.keyHint ? `（…${data.keyHint}）` : ''}；留空保持不变，填写新值可替换。`;
         } else {
-            keyNote.textContent = '留空表示不绑定 KEY；保存后可在条目上拉取并保存模型。';
+            keyNote.textContent = '留空表示不绑定 KEY；保存后编辑条目时可以拉取并保存模型。';
         }
     }
+    if (modelField) {
+        modelField.hidden = mode !== 'edit';
+    }
+    fillModelSelect(formModels, data.model || '');
+    setFormFetching(false);
+    setModelNote('使用当前地址和 KEY 拉取，模型列表会保存在该条目中。');
 
     if (mode === 'add' && !nameInput.value) {
         const state = getState();
@@ -1027,6 +1078,14 @@ function closeForm() {
         errorEl.hidden = true;
         errorEl.textContent = '';
     }
+    formFetchSeq++;
+    formModelFetching = false;
+    formModels = [];
+    const modelField = document.getElementById('st-uas-model-field');
+    if (modelField) {
+        modelField.hidden = true;
+    }
+    setFormFetching(false);
     formMode = 'add';
     editingId = null;
 }
@@ -1053,6 +1112,179 @@ function showFormError(message) {
     }
     errorEl.textContent = message;
     errorEl.hidden = false;
+}
+
+function fillModelSelect(models, selected) {
+    const select = document.getElementById('st-uas-model-select');
+    if (!select) {
+        return;
+    }
+    const list = Array.isArray(models) ? models : [];
+    select.textContent = '';
+    if (!list.length) {
+        const option = document.createElement('option');
+        option.value = '';
+        option.textContent = '尚未拉取模型';
+        select.appendChild(option);
+        select.disabled = true;
+        return;
+    }
+    for (const model of list) {
+        const option = document.createElement('option');
+        option.value = model;
+        option.textContent = model;
+        select.appendChild(option);
+    }
+    select.disabled = formModelFetching;
+    const preferred = typeof selected === 'string' && list.includes(selected) ? selected : list[0];
+    select.value = preferred;
+}
+
+function setFormFetching(fetching) {
+    formModelFetching = !!fetching;
+    const button = document.getElementById('st-uas-fetch-models');
+    const select = document.getElementById('st-uas-model-select');
+    if (button) {
+        button.disabled = formModelFetching;
+        const icon = button.querySelector('i');
+        const label = button.querySelector('span');
+        if (icon) {
+            icon.className = formModelFetching ? 'fa-solid fa-spinner fa-spin' : 'fa-solid fa-download';
+        }
+        if (label) {
+            label.textContent = formModelFetching ? '拉取中…' : '拉取模型';
+        }
+    }
+    if (select) {
+        select.disabled = formModelFetching || !formModels.length;
+    }
+}
+
+function setModelNote(text) {
+    const note = document.getElementById('st-uas-model-note');
+    if (note) {
+        note.textContent = text;
+    }
+}
+
+async function onFetchModelsClick() {
+    if (formMode !== 'edit' || !editingId || formModelFetching) {
+        return;
+    }
+    const ctx = getContext();
+    if (!ctx) {
+        return;
+    }
+    const urlInput = document.getElementById('st-uas-url-input');
+    const keyInput = document.getElementById('st-uas-key-input');
+    const clearKeyInput = document.getElementById('st-uas-clear-key');
+    const nameInput = document.getElementById('st-uas-name-input');
+    const errorEl = document.getElementById('st-uas-form-error');
+    if (errorEl) {
+        errorEl.hidden = true;
+        errorEl.textContent = '';
+    }
+
+    const url = normalizeUrl(urlInput?.value);
+    if (!url) {
+        showFormError('请先填写 API 地址。');
+        urlInput?.focus();
+        return;
+    }
+    if (!isValidHttpUrl(url)) {
+        showFormError('地址格式不正确，需要以 http:// 或 https:// 开头。');
+        urlInput?.focus();
+        return;
+    }
+
+    const state = getState(ctx);
+    const existing = state.entries.find(item => item.id === editingId);
+    if (!existing) {
+        showFormError('条目不存在，请关闭后重试。');
+        return;
+    }
+
+    const target = getUrlTarget(ctx);
+    const oldField = existing.field || '';
+    const nextField = target.supported ? target.field : oldField;
+    const nextSource = target.supported ? target.source : (existing.source || '');
+    if (!nextField) {
+        showFormError('当前 API 类型不支持拉取模型。');
+        return;
+    }
+
+    const keyValue = String(keyInput?.value ?? '').trim();
+    const clearKey = !!clearKeyInput?.checked;
+    const name = (nameInput?.value ?? '').trim().slice(0, 40) || existing.name;
+    const requestSeq = ++formFetchSeq;
+    const requestEditingId = editingId;
+    const tempEntry = { ...existing, url, field: nextField, source: nextSource };
+    let tempSecretId = null;
+
+    setFormFetching(true);
+    setModelNote('正在按酒馆同款方式拉取模型…');
+    try {
+        if (nextField === 'custom_url') {
+            if (clearKey) {
+                delete tempEntry.secretId;
+            } else if (keyValue) {
+                const secretState = await readCustomSecretState(ctx);
+                const list = secretState?.[CUSTOM_SECRET_KEY];
+                const previousActiveId = Array.isArray(list)
+                    ? (list.find(secret => secret.active)?.id || null)
+                    : null;
+                tempSecretId = await writeCustomSecret(ctx, keyValue, `临时拉取 · ${name}`);
+                tempEntry.secretId = tempSecretId;
+                if (previousActiveId && previousActiveId !== tempSecretId) {
+                    await rotateCustomSecret(ctx, previousActiveId);
+                }
+            }
+        } else if (nextField === 'reverse_proxy') {
+            if (clearKey) {
+                delete tempEntry.apiKey;
+            } else if (keyValue) {
+                tempEntry.apiKey = keyValue;
+            } else if (oldField !== 'reverse_proxy') {
+                delete tempEntry.apiKey;
+            }
+        }
+
+        const models = await fetchModelsForEntry(ctx, tempEntry);
+        if (requestSeq !== formFetchSeq || formMode !== 'edit' || editingId !== requestEditingId) {
+            return;
+        }
+        formModels = models.slice();
+        fillModelSelect(formModels, existing.model || '');
+        const chosenModel = document.getElementById('st-uas-model-select')?.value || formModels[0] || '';
+        const sameTarget = normalizeUrl(existing.url) === url && nextField === (existing.field || nextField);
+        if (sameTarget) {
+            const latestState = getState(ctx);
+            const latestEntry = latestState.entries.find(item => item.id === existing.id);
+            if (latestEntry) {
+                latestEntry.models = formModels.slice();
+                latestEntry.model = chosenModel;
+                saveState(ctx);
+                refreshUI();
+            }
+            setModelNote(`已拉取并保存 ${models.length} 个模型；可在下拉框切换后点「保存修改」。`);
+        } else {
+            setModelNote(`已拉取 ${models.length} 个模型；点击「保存修改」后会保存到该条目。`);
+        }
+        toast('success', `已拉取 ${models.length} 个模型${sameTarget ? '并保存' : ''}`);
+    } catch (error) {
+        console.warn(`[${MODULE_NAME}] 拉取模型失败`, error);
+        if (requestSeq === formFetchSeq && formMode === 'edit' && editingId === requestEditingId) {
+            setModelNote('拉取失败，请检查地址、KEY 或 API 类型后重试。');
+            showFormError(`拉取模型失败：${error?.message || '请检查地址或 KEY'}`);
+        }
+    } finally {
+        if (tempSecretId) {
+            await deleteCustomSecret(ctx, tempSecretId);
+        }
+        if (requestSeq === formFetchSeq && formMode === 'edit' && editingId === requestEditingId) {
+            setFormFetching(false);
+        }
+    }
 }
 
 async function onSubmitForm(event) {
@@ -1178,6 +1410,21 @@ async function onSubmitForm(event) {
             }
         }
 
+        if (existing && formMode === 'edit') {
+            const modelSelect = document.getElementById('st-uas-model-select');
+            const chosenModel = String(modelSelect?.value ?? '').trim();
+            if (Array.isArray(formModels) && formModels.length) {
+                entry.models = formModels.slice();
+                entry.model = chosenModel && entry.models.includes(chosenModel)
+                    ? chosenModel
+                    : entry.models[0];
+            } else if (Array.isArray(entry.models) && entry.models.length) {
+                entry.model = chosenModel && entry.models.includes(chosenModel)
+                    ? chosenModel
+                    : (getEntryModelName(entry) || entry.models[0]);
+            }
+        }
+
         if (!existing) {
             state.entries.push(entry);
         }
@@ -1243,8 +1490,6 @@ function onListClick(event) {
                 closePanel();
             }
         });
-    } else if (action === 'fetch-models') {
-        fetchModelsForEntryById(id);
     } else if (action === 'edit') {
         const entry = getState().entries.find(item => item.id === id);
         if (entry) {
@@ -1255,6 +1500,8 @@ function onListClick(event) {
                 keyBound: entryHasBoundKey(entry),
                 keyHint: entry.keyHint || '',
                 field: entry.field || '',
+                models: Array.isArray(entry.models) ? entry.models : [],
+                model: entry.model || '',
             });
         }
     } else if (action === 'delete') {
@@ -1263,38 +1510,6 @@ function onListClick(event) {
         confirmDelete(id);
     } else if (action === 'delete-cancel') {
         cancelPendingDelete();
-        refreshUI();
-    }
-}
-
-async function fetchModelsForEntryById(id) {
-    const ctx = getContext();
-    if (!ctx) {
-        return;
-    }
-    const state = getState(ctx);
-    const entry = state.entries.find(item => item.id === id);
-    if (!entry || fetchingModelIds.has(id)) {
-        return;
-    }
-    const snapshot = { ...entry };
-    fetchingModelIds.add(id);
-    refreshUI();
-    try {
-        const models = await fetchModelsForEntry(ctx, snapshot);
-        const latestState = getState(ctx);
-        const latestEntry = latestState.entries.find(item => item.id === id);
-        if (latestEntry) {
-            latestEntry.models = models;
-            latestEntry.modelsFetchedAt = Date.now();
-            saveState(ctx);
-            toast('success', `已拉取并保存 ${models.length} 个模型：${latestEntry.name}`);
-        }
-    } catch (error) {
-        console.warn(`[${MODULE_NAME}] 拉取模型失败`, error);
-        toast('error', `拉取模型失败：${error?.message || '请检查地址或 KEY'}`);
-    } finally {
-        fetchingModelIds.delete(id);
         refreshUI();
     }
 }
@@ -1358,12 +1573,8 @@ function refreshUI() {
     const wandItem = document.getElementById(WAND_ITEM_ID);
     if (wandItem) {
         wandItem.title = activeEntry
-            ? `已选地址：${activeEntry.name}（只切换 API 地址，不改预设）`
+            ? `已选地址：${activeEntry.name}（只切换 API 地址和 KEY，不改预设）`
             : '保存并切换主聊天 API 地址（不切换预设）';
-        const current = wandItem.querySelector('.st-uas-wand-current');
-        if (current) {
-            current.textContent = activeEntry ? `· ${activeEntry.name}` : '';
-        }
     }
 
     const overlay = document.getElementById(OVERLAY_ID);
@@ -1482,17 +1693,18 @@ function renderList(state, target, mainApi) {
             : '当前条目未绑定 KEY，切换时不会改动酒馆里的 KEY';
         metaLine.appendChild(keyTag);
 
-        const fetching = fetchingModelIds.has(entry.id);
         const models = Array.isArray(entry.models) ? entry.models : [];
+        const modelName = getEntryModelName(entry);
         const modelTag = document.createElement('span');
-        modelTag.className = `st-uas-meta-tag${models.length ? ' has-models' : ''}`;
-        if (fetching) {
-            modelTag.textContent = '正在拉取模型…';
-        } else if (models.length) {
-            modelTag.textContent = `已保存 ${models.length} 个模型`;
-            modelTag.title = models.slice(0, 60).join('\n') + (models.length > 60 ? `\n…共 ${models.length} 个` : '');
+        modelTag.className = `st-uas-meta-tag${modelName ? ' has-models' : ''}`;
+        if (modelName) {
+            modelTag.textContent = `模型：${modelName}`;
+            modelTag.title = models.length > 1
+                ? `已保存模型（${models.length}）：\n${models.slice(0, 60).join('\n')}${models.length > 60 ? `\n…共 ${models.length} 个` : ''}`
+                : `已保存模型：${modelName}`;
         } else {
-            modelTag.textContent = '未拉取模型';
+            modelTag.textContent = '未保存模型';
+            modelTag.title = '在编辑条目里可以拉取并保存模型';
         }
         metaLine.appendChild(modelTag);
 
@@ -1519,18 +1731,6 @@ function renderList(state, target, mainApi) {
             confirmWrap.append(question, confirmButton, cancelButton);
             actions.appendChild(confirmWrap);
         } else {
-            const fetchButton = document.createElement('button');
-            fetchButton.type = 'button';
-            fetchButton.className = 'st-uas-icon-btn';
-            fetchButton.dataset.action = 'fetch-models';
-            fetchButton.disabled = fetching;
-            fetchButton.title = fetching ? '正在拉取模型…' : '按酒馆的方式拉取并保存模型列表';
-            fetchButton.setAttribute('aria-label', `拉取模型 ${entry.name}`);
-            const fetchIcon = document.createElement('i');
-            fetchIcon.className = fetching ? 'fa-solid fa-spinner fa-spin' : 'fa-solid fa-download';
-            fetchIcon.setAttribute('aria-hidden', 'true');
-            fetchButton.appendChild(fetchIcon);
-
             const editButton = document.createElement('button');
             editButton.type = 'button';
             editButton.className = 'st-uas-icon-btn';
@@ -1553,7 +1753,7 @@ function renderList(state, target, mainApi) {
             deleteIcon.setAttribute('aria-hidden', 'true');
             deleteButton.appendChild(deleteIcon);
 
-            actions.append(fetchButton, editButton, deleteButton);
+            actions.append(editButton, deleteButton);
         }
 
         row.append(mainButton, actions);
@@ -1592,12 +1792,9 @@ function tryInsertWandItem() {
 
     const label = document.createElement('span');
     label.className = 'st-uas-wand-label';
-    label.textContent = 'API 地址切换';
+    label.textContent = 'API地址';
 
-    const current = document.createElement('span');
-    current.className = 'st-uas-wand-current';
-
-    item.append(icon, label, current);
+    item.append(icon, label);
     item.addEventListener('click', () => openPanel());
     item.addEventListener('keydown', event => {
         if (event.key === 'Enter' || event.key === ' ') {
