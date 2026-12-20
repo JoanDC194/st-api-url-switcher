@@ -180,9 +180,11 @@
 .st-uas-toggle-row {
     display: flex;
     align-items: center;
+    justify-content: flex-start;
     gap: 10px;
-    margin-top: 10px;
-    padding: 6px 2px;
+    width: 100%;
+    margin: 10px 0 0;
+    padding: 6px 0;
     cursor: pointer;
     user-select: none;
     -webkit-user-select: none;
@@ -719,7 +721,7 @@
     }
 
     .st-uas-toggle-row {
-        padding: 10px 2px;
+        padding: 10px 0;
     }
 
     .st-uas-toggle-ui {
