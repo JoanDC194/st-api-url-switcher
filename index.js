@@ -13,9 +13,15 @@ const OVERLAY_ID = 'st_api_url_switcher_overlay';
 
 // 1.15.0 中支持反向代理的聊天补全来源；优先从页面 data-source 自动识别，兼容后续版本新增来源
 const REVERSE_PROXY_FALLBACK_SOURCES = ['openai', 'claude', 'mistralai', 'makersuite', 'vertexai', 'deepseek', 'xai'];
+// 酒馆状态检查接口能返回模型列表的反向代理来源（Claude / Vertex AI 在酒馆里本身不提供模型拉取）
+const FETCHABLE_REVERSE_PROXY_SOURCES = ['openai', 'mistralai', 'makersuite', 'deepseek', 'xai'];
+const CUSTOM_SECRET_KEY = 'api_key_custom';
+// 1.15.0 使用 #openai_proxy_password，1.19.x 改为 #openai_proxy_access_key
+const PROXY_PASSWORD_SELECTORS = ['#openai_proxy_password', '#openai_proxy_access_key'];
 
 let initialized = false;
 let isApplying = false;
+const fetchingModelIds = new Set();
 let restoreTimer = null;
 let refreshTimer = null;
 let wandRetryTimer = null;
@@ -211,7 +217,37 @@ function normalizeEntry(raw) {
     }
     const rawName = typeof raw.name === 'string' ? raw.name.trim() : '';
     const name = rawName || hostLabel(url) || '未命名地址';
-    return { id, name, url };
+    const entry = { id, name, url };
+
+    if (raw.field === 'custom_url' || raw.field === 'reverse_proxy') {
+        entry.field = raw.field;
+    }
+    if (typeof raw.source === 'string' && raw.source.trim()) {
+        entry.source = raw.source.trim();
+    }
+    // 反向代理的 KEY 与酒馆一致，保存在 Proxy Password 设置里
+    if (typeof raw.apiKey === 'string' && raw.apiKey) {
+        entry.apiKey = raw.apiKey;
+    }
+    // 自定义 API 的 KEY 保存在酒馆后端密钥里，这里只记录密钥 ID
+    if (typeof raw.secretId === 'string' && raw.secretId) {
+        entry.secretId = raw.secretId;
+    }
+    if (typeof raw.keyHint === 'string' && raw.keyHint) {
+        entry.keyHint = raw.keyHint;
+    }
+    if (Array.isArray(raw.models)) {
+        entry.models = Array.from(new Set(
+            raw.models
+                .filter(model => typeof model === 'string' && model.trim())
+                .map(model => model.trim()),
+        )).sort((a, b) => a.localeCompare(b));
+    }
+    if (typeof raw.modelsFetchedAt === 'number' && Number.isFinite(raw.modelsFetchedAt)) {
+        entry.modelsFetchedAt = raw.modelsFetchedAt;
+    }
+
+    return entry;
 }
 
 function normalizeStateObject(raw) {
@@ -267,9 +303,278 @@ function saveState(ctx = getContext()) {
     }
 }
 
+/* ---------------------------- KEY 与模型 ---------------------------- */
+
+function getApiRequestHeaders(ctx = getContext()) {
+    try {
+        if (ctx && typeof ctx.getRequestHeaders === 'function') {
+            return ctx.getRequestHeaders();
+        }
+    } catch (error) {
+        console.warn(`[${MODULE_NAME}] 获取请求头失败`, error);
+    }
+    return { 'Content-Type': 'application/json' };
+}
+
+function makeKeyHint(key) {
+    const value = String(key ?? '').trim();
+    if (!value) {
+        return '';
+    }
+    return value.length <= 4 ? value : value.slice(-4);
+}
+
+function entryHasBoundKey(entry) {
+    return !!(entry && (entry.apiKey || entry.secretId));
+}
+
+async function readCustomSecretState(ctx) {
+    try {
+        const response = await fetch('/api/secrets/read', {
+            method: 'POST',
+            headers: getApiRequestHeaders(ctx),
+            cache: 'no-store',
+        });
+        if (!response.ok) {
+            return null;
+        }
+        return await response.json();
+    } catch (error) {
+        console.warn(`[${MODULE_NAME}] 读取酒馆密钥状态失败`, error);
+        return null;
+    }
+}
+
+async function writeCustomSecret(ctx, value, label) {
+    const response = await fetch('/api/secrets/write', {
+        method: 'POST',
+        headers: getApiRequestHeaders(ctx),
+        body: JSON.stringify({ key: CUSTOM_SECRET_KEY, value, label }),
+    });
+    if (!response.ok) {
+        throw new Error(`保存 KEY 失败（HTTP ${response.status}）`);
+    }
+    const data = await response.json();
+    if (!data?.id) {
+        throw new Error('保存 KEY 失败：酒馆没有返回密钥 ID');
+    }
+    return data.id;
+}
+
+async function rotateCustomSecret(ctx, id) {
+    try {
+        const response = await fetch('/api/secrets/rotate', {
+            method: 'POST',
+            headers: getApiRequestHeaders(ctx),
+            body: JSON.stringify({ key: CUSTOM_SECRET_KEY, id }),
+        });
+        return response.ok;
+    } catch (error) {
+        console.warn(`[${MODULE_NAME}] 切换自定义 API KEY 失败`, error);
+        return false;
+    }
+}
+
+async function deleteInactiveCustomSecret(ctx, id) {
+    if (!id) {
+        return;
+    }
+    try {
+        const state = await readCustomSecretState(ctx);
+        const list = state?.[CUSTOM_SECRET_KEY];
+        const secret = Array.isArray(list) ? list.find(item => item.id === id) : null;
+        if (!secret || secret.active) {
+            return;
+        }
+        await fetch('/api/secrets/delete', {
+            method: 'POST',
+            headers: getApiRequestHeaders(ctx),
+            body: JSON.stringify({ key: CUSTOM_SECRET_KEY, id }),
+        });
+    } catch (error) {
+        console.warn(`[${MODULE_NAME}] 清理旧 KEY 失败`, error);
+    }
+}
+
+function applyProxyPassword(ctx, value) {
+    const next = String(value ?? '');
+    const oai = getOaiSettings(ctx);
+    if (oai) {
+        oai.proxy_password = next;
+    }
+    for (const selector of PROXY_PASSWORD_SELECTORS) {
+        const input = document.querySelector(selector);
+        if (!input || input.value === next) {
+            continue;
+        }
+        input.value = next;
+        try {
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+        } catch {
+            // 忽略
+        }
+    }
+}
+
+async function applyEntryKey(ctx, entry, target) {
+    if (!entry || !target?.supported) {
+        return { ok: true, skipped: true };
+    }
+    if (entry.field && entry.field !== target.field) {
+        return { ok: true, skipped: true };
+    }
+    const keyKind = entry.field || target.field;
+
+    if (keyKind === 'custom_url') {
+        if (!entry.secretId) {
+            return { ok: true, skipped: true };
+        }
+        const secretState = await readCustomSecretState(ctx);
+        const list = secretState?.[CUSTOM_SECRET_KEY];
+        if (!Array.isArray(list) || !list.some(secret => secret.id === entry.secretId)) {
+            return { ok: false, reason: 'missing' };
+        }
+        const ok = await rotateCustomSecret(ctx, entry.secretId);
+        return ok ? { ok: true } : { ok: false, reason: 'rotate' };
+    }
+
+    if (keyKind === 'reverse_proxy') {
+        if (typeof entry.apiKey === 'string' && entry.apiKey) {
+            applyProxyPassword(ctx, entry.apiKey);
+            return { ok: true };
+        }
+    }
+
+    return { ok: true, skipped: true };
+}
+
+function extractModelIds(payload) {
+    let raw = [];
+    if (Array.isArray(payload?.data)) {
+        raw = payload.data;
+    } else if (Array.isArray(payload?.data?.data)) {
+        raw = payload.data.data;
+    } else if (Array.isArray(payload)) {
+        raw = payload;
+    }
+    const ids = [];
+    for (const item of raw) {
+        const id = typeof item === 'string' ? item : item?.id;
+        if (typeof id === 'string' && id.trim()) {
+            ids.push(id.trim());
+        }
+    }
+    return Array.from(new Set(ids)).sort((a, b) => a.localeCompare(b));
+}
+
+function resolveEntryFetchContext(ctx, entry) {
+    const currentTarget = getUrlTarget(ctx);
+    let field = entry.field || (currentTarget.supported ? currentTarget.field : '');
+    let source = entry.source || (currentTarget.supported ? currentTarget.source : '');
+    if (!field) {
+        if (source === 'custom') {
+            field = 'custom_url';
+        } else if (source) {
+            field = 'reverse_proxy';
+        }
+    }
+    if (field === 'custom_url') {
+        source = 'custom';
+    }
+    return { field, source };
+}
+
+function canFetchModelsForContext(field, source) {
+    if (field === 'custom_url' || source === 'custom') {
+        return true;
+    }
+    return FETCHABLE_REVERSE_PROXY_SOURCES.includes(source);
+}
+
+async function fetchModelsForEntry(ctx, entry) {
+    const { field, source } = resolveEntryFetchContext(ctx, entry);
+    if (!entry?.url) {
+        throw new Error('请先填写 API 地址');
+    }
+    if (!isValidHttpUrl(entry.url)) {
+        throw new Error('地址格式不正确，需要以 http:// 或 https:// 开头');
+    }
+    const oai = getOaiSettings(ctx);
+    const isCustom = field === 'custom_url' || source === 'custom';
+    if (!isCustom && !canFetchModelsForContext(field, source)) {
+        throw new Error(`当前 API 类型「${getSourceLabel(source)}」不支持自动拉取模型`);
+    }
+
+    const body = {
+        chat_completion_source: isCustom ? 'custom' : source,
+        reverse_proxy: '',
+        proxy_password: '',
+    };
+    if (isCustom) {
+        body.custom_url = entry.url;
+        if (oai && oai.custom_include_headers !== undefined) {
+            body.custom_include_headers = oai.custom_include_headers;
+        }
+        if (entry.secretId) {
+            body.secret_id = entry.secretId;
+        }
+    } else {
+        body.reverse_proxy = entry.url;
+        body.proxy_password = entry.apiKey || (typeof oai?.proxy_password === 'string' ? oai.proxy_password : '');
+    }
+
+    let previousActiveId = null;
+    let rotated = false;
+    if (isCustom && entry.secretId) {
+        const secretState = await readCustomSecretState(ctx);
+        const list = secretState?.[CUSTOM_SECRET_KEY];
+        if (!Array.isArray(list) || !list.some(secret => secret.id === entry.secretId)) {
+            throw new Error('绑定的 KEY 在酒馆里不存在了，请重新编辑绑定');
+        }
+        const active = list.find(secret => secret.active);
+        previousActiveId = active?.id || null;
+        if (previousActiveId !== entry.secretId) {
+            const ok = await rotateCustomSecret(ctx, entry.secretId);
+            if (!ok) {
+                throw new Error('切换 KEY 失败');
+            }
+            rotated = true;
+        }
+    }
+
+    try {
+        const response = await fetch('/api/backends/chat-completions/status', {
+            method: 'POST',
+            headers: getApiRequestHeaders(ctx),
+            body: JSON.stringify(body),
+            cache: 'no-cache',
+        });
+        if (!response.ok) {
+            throw new Error(`接口返回 HTTP ${response.status}（请检查地址、KEY 或网络）`);
+        }
+        const payload = await response.json();
+        if (payload?.error) {
+            throw new Error('接口没有返回模型列表（请检查 KEY、地址或该 API 类型是否支持）');
+        }
+        const ids = extractModelIds(payload);
+        if (!ids.length) {
+            throw new Error('接口返回了 0 个模型');
+        }
+        return ids;
+    } finally {
+        if (rotated && previousActiveId && previousActiveId !== entry.secretId) {
+            try {
+                await rotateCustomSecret(ctx, previousActiveId);
+            } catch {
+                // 忽略恢复失败
+            }
+        }
+    }
+}
+
 /* ---------------------------- 核心逻辑 ---------------------------- */
 
-function applyEntryById(id, options = {}) {
+async function applyEntryById(id, options = {}) {
     const ctx = getContext();
     if (!ctx) {
         return false;
@@ -295,7 +600,28 @@ function applyEntryById(id, options = {}) {
         return false;
     }
 
-    const url = normalizeUrl(entry.url);
+    const fieldMismatch = !!(entry.field && entry.field !== target.field);
+    let keyResult = { ok: true, skipped: true };
+    try {
+        keyResult = await applyEntryKey(ctx, entry, target);
+    } catch (error) {
+        console.warn(`[${MODULE_NAME}] 应用 KEY 失败`, error);
+        keyResult = { ok: false, reason: 'error' };
+    }
+    if (!keyResult.ok && !options.silent) {
+        toast('warning', keyResult.reason === 'missing'
+            ? `已切换地址，但「${entry.name}」绑定的 KEY 在酒馆里不存在，请重新编辑绑定`
+            : `已切换地址，但「${entry.name}」的 KEY 切换失败，请检查酒馆连接`);
+    } else if (fieldMismatch && entryHasBoundKey(entry) && !options.silent) {
+        toast('info', `地址已切换；该条目的 KEY 属于另一种 API 类型，未自动切换 KEY`);
+    }
+
+    const latestState = getState(ctx);
+    const latestEntry = latestState.entries.find(item => item.id === id);
+    if (!latestEntry) {
+        return false;
+    }
+    const url = normalizeUrl(latestEntry.url);
     const oai = getOaiSettings(ctx);
     const input = document.querySelector(target.selector);
 
@@ -303,6 +629,12 @@ function applyEntryById(id, options = {}) {
     try {
         if (oai) {
             oai[target.field] = url;
+            if (!latestEntry.field) {
+                latestEntry.field = target.field;
+            }
+            if (!latestEntry.source && target.source) {
+                latestEntry.source = target.source;
+            }
         }
         if (input) {
             input.value = url;
@@ -315,7 +647,7 @@ function applyEntryById(id, options = {}) {
     }
     isApplying = false;
 
-    state.activeId = entry.id;
+    latestState.activeId = latestEntry.id;
     saveState(ctx);
 
     if (options.reconnect !== false) {
@@ -365,10 +697,14 @@ function restoreActiveUrl() {
         return;
     }
     const current = getCurrentUrl(ctx, target);
-    if (normalizeUrl(current) === normalizeUrl(entry.url)) {
+    const urlMatches = normalizeUrl(current) === normalizeUrl(entry.url);
+    const keyApplicable = entryHasBoundKey(entry) && (!entry.field || entry.field === target.field);
+    if (urlMatches && !keyApplicable) {
         return;
     }
-    applyEntryById(entry.id, { reconnect: true, silent: true });
+    applyEntryById(entry.id, { reconnect: !urlMatches, silent: true }).catch(error => {
+        console.warn(`[${MODULE_NAME}] 恢复地址失败`, error);
+    });
 }
 
 function scheduleRestore() {
@@ -427,7 +763,7 @@ function ensurePanel() {
             <div class="st-uas-header">
                 <div class="st-uas-heading">
                     <div class="st-uas-title" id="st-uas-title">API 地址切换</div>
-                    <div class="st-uas-subtitle">只切换主聊天接口地址，不会切换当前预设</div>
+                    <div class="st-uas-subtitle">只切换主聊天接口地址和绑定的 KEY，不会切换当前预设</div>
                 </div>
                 <button type="button" class="st-uas-icon-btn st-uas-close" id="st-uas-close" aria-label="关闭" title="关闭">
                     <i class="fa-solid fa-xmark" aria-hidden="true"></i>
@@ -470,6 +806,15 @@ function ensurePanel() {
                     <div class="st-uas-field">
                         <label class="st-uas-field-label" for="st-uas-url-input">地址</label>
                         <input type="text" id="st-uas-url-input" class="st-uas-input" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://example.com/v1">
+                    </div>
+                    <div class="st-uas-field">
+                        <label class="st-uas-field-label" for="st-uas-key-input">API Key（可选，绑定到该地址）</label>
+                        <input type="password" id="st-uas-key-input" class="st-uas-input" autocomplete="new-password" autocapitalize="off" spellcheck="false" placeholder="留空表示不新增绑定">
+                        <div class="st-uas-field-note" id="st-uas-key-note">留空表示不绑定 KEY；保存后可在条目上拉取并保存模型。</div>
+                        <label class="st-uas-clear-key" id="st-uas-clear-key-row" hidden>
+                            <input type="checkbox" id="st-uas-clear-key">
+                            <span>清除已绑定的 KEY</span>
+                        </label>
                     </div>
                     <div class="st-uas-form-error" id="st-uas-form-error" hidden></div>
                     <div class="st-uas-form-actions">
@@ -606,6 +951,10 @@ function openForm(mode, data = {}) {
     const form = document.getElementById('st-uas-form');
     const nameInput = document.getElementById('st-uas-name-input');
     const urlInput = document.getElementById('st-uas-url-input');
+    const keyInput = document.getElementById('st-uas-key-input');
+    const keyNote = document.getElementById('st-uas-key-note');
+    const clearKeyRow = document.getElementById('st-uas-clear-key-row');
+    const clearKeyInput = document.getElementById('st-uas-clear-key');
     const errorEl = document.getElementById('st-uas-form-error');
     const saveButton = document.getElementById('st-uas-form-save');
     if (!form || !nameInput || !urlInput) {
@@ -616,6 +965,23 @@ function openForm(mode, data = {}) {
     editingId = mode === 'edit' ? (data.id ?? null) : null;
     nameInput.value = data.name ?? '';
     urlInput.value = data.url ?? '';
+    if (keyInput) {
+        keyInput.value = '';
+    }
+    if (clearKeyInput) {
+        clearKeyInput.checked = false;
+    }
+    const hasBoundKey = mode === 'edit' && !!data.keyBound;
+    if (clearKeyRow) {
+        clearKeyRow.hidden = !hasBoundKey;
+    }
+    if (keyNote) {
+        if (hasBoundKey) {
+            keyNote.textContent = `当前已绑定 KEY${data.keyHint ? `（…${data.keyHint}）` : ''}；留空保持不变，填写新值可替换。`;
+        } else {
+            keyNote.textContent = '留空表示不绑定 KEY；保存后可在条目上拉取并保存模型。';
+        }
+    }
 
     if (mode === 'add' && !nameInput.value) {
         const state = getState();
@@ -629,6 +995,7 @@ function openForm(mode, data = {}) {
     }
     if (saveButton) {
         saveButton.textContent = mode === 'edit' ? '保存修改' : '保存';
+        saveButton.disabled = false;
     }
     form.hidden = false;
     cancelPendingDelete();
@@ -688,7 +1055,7 @@ function showFormError(message) {
     errorEl.hidden = false;
 }
 
-function onSubmitForm(event) {
+async function onSubmitForm(event) {
     event.preventDefault();
     const ctx = getContext();
     if (!ctx) {
@@ -697,8 +1064,13 @@ function onSubmitForm(event) {
     const state = getState(ctx);
     const nameInput = document.getElementById('st-uas-name-input');
     const urlInput = document.getElementById('st-uas-url-input');
+    const keyInput = document.getElementById('st-uas-key-input');
+    const clearKeyInput = document.getElementById('st-uas-clear-key');
+    const saveButton = document.getElementById('st-uas-form-save');
     const name = (nameInput?.value ?? '').trim().slice(0, 40);
     const url = normalizeUrl(urlInput?.value);
+    const keyValue = String(keyInput?.value ?? '').trim();
+    const clearKey = !!clearKeyInput?.checked && formMode === 'edit';
 
     if (!name) {
         showFormError('请填写一个名称，方便之后辨认。');
@@ -722,45 +1094,130 @@ function onSubmitForm(event) {
         return;
     }
 
-    if (formMode === 'edit' && editingId) {
-        const entry = state.entries.find(item => item.id === editingId);
-        if (!entry) {
+    if (saveButton?.disabled) {
+        return;
+    }
+    if (saveButton) {
+        saveButton.disabled = true;
+    }
+
+    try {
+        const target = getUrlTarget(ctx);
+        const current = target.supported ? getCurrentUrl(ctx, target) : '';
+        const existing = formMode === 'edit' && editingId
+            ? state.entries.find(item => item.id === editingId)
+            : null;
+        if (formMode === 'edit' && editingId && !existing) {
             closeForm();
             refreshUI();
             return;
         }
-        const wasActive = state.activeId === entry.id;
-        const urlChanged = normalizeUrl(entry.url) !== url;
+
+        const entry = existing || { id: createId(), name, url };
+        const wasActive = !!existing && state.activeId === entry.id;
+        const urlChanged = !!existing && normalizeUrl(existing.url) !== url;
+        const willBeCurrent = target.supported && !!current && normalizeUrl(current) === url;
+        const oldField = entry.field || '';
+        const nextField = target.supported ? target.field : oldField;
+
         entry.name = name;
         entry.url = url;
-        const target = getUrlTarget(ctx);
-        const current = target.supported ? getCurrentUrl(ctx, target) : '';
-        if (current && normalizeUrl(current) === url) {
+        if (target.supported) {
+            entry.field = target.field;
+            entry.source = target.source;
+        }
+        if (oldField && nextField && oldField !== nextField) {
+            if (oldField === 'custom_url') {
+                delete entry.secretId;
+                delete entry.keyHint;
+            } else {
+                delete entry.apiKey;
+                delete entry.keyHint;
+            }
+        }
+
+        let keyChanged = false;
+        const keyKind = nextField || '';
+        if (keyKind === 'custom_url') {
+            if (clearKey && entry.secretId) {
+                const oldId = entry.secretId;
+                delete entry.secretId;
+                delete entry.keyHint;
+                keyChanged = true;
+                await deleteInactiveCustomSecret(ctx, oldId);
+            }
+            if (keyValue) {
+                let previousActiveId = null;
+                if (!willBeCurrent) {
+                    const secretState = await readCustomSecretState(ctx);
+                    const list = secretState?.[CUSTOM_SECRET_KEY];
+                    previousActiveId = Array.isArray(list) ? (list.find(secret => secret.active)?.id || null) : null;
+                }
+                const newId = await writeCustomSecret(ctx, keyValue, `API 地址切换 · ${name}`);
+                const oldId = entry.secretId && entry.secretId !== newId ? entry.secretId : null;
+                entry.secretId = newId;
+                entry.keyHint = makeKeyHint(keyValue);
+                keyChanged = true;
+                if (previousActiveId && previousActiveId !== newId && !willBeCurrent) {
+                    await rotateCustomSecret(ctx, previousActiveId);
+                }
+                if (oldId) {
+                    await deleteInactiveCustomSecret(ctx, oldId);
+                }
+            }
+        } else if (keyKind === 'reverse_proxy') {
+            if (clearKey && entry.apiKey) {
+                delete entry.apiKey;
+                delete entry.keyHint;
+                keyChanged = true;
+            }
+            if (keyValue) {
+                entry.apiKey = keyValue;
+                entry.keyHint = makeKeyHint(keyValue);
+                keyChanged = true;
+            }
+        }
+
+        if (!existing) {
+            state.entries.push(entry);
+        }
+
+        if (willBeCurrent) {
             state.activeId = entry.id;
         }
+
         saveState(ctx);
         closeForm();
-        if (wasActive && urlChanged) {
-            applyEntryById(entry.id);
-            toast('success', '已保存修改并切换到新地址，预设未改动');
+
+        const shouldApply = willBeCurrent && (urlChanged || keyChanged || !existing);
+        if (shouldApply) {
+            const applied = await applyEntryById(entry.id, { reconnect: urlChanged || keyChanged });
+            if (applied) {
+                if (urlChanged) {
+                    toast('success', '已保存修改并切换到新地址，预设未改动');
+                } else if (keyChanged) {
+                    toast('success', '已保存修改并应用新的 KEY');
+                } else {
+                    toast('success', `已保存「${entry.name}」`);
+                }
+            }
+        } else if (wasActive && (urlChanged || keyChanged)) {
+            const applied = await applyEntryById(entry.id);
+            if (applied) {
+                toast('success', urlChanged ? '已保存修改并切换到新地址，预设未改动' : '已保存修改并应用新的 KEY');
+            }
         } else {
             refreshUI();
-            toast('success', '已保存修改');
+            toast('success', existing ? '已保存修改' : `已保存「${entry.name}」`);
         }
-        return;
+    } catch (error) {
+        console.warn(`[${MODULE_NAME}] 保存条目失败`, error);
+        showFormError(error?.message || '保存失败，请稍后再试。');
+    } finally {
+        if (saveButton) {
+            saveButton.disabled = false;
+        }
     }
-
-    const entry = { id: createId(), name, url };
-    state.entries.push(entry);
-    const target = getUrlTarget(ctx);
-    const current = target.supported ? getCurrentUrl(ctx, target) : '';
-    if (normalizeUrl(current) === url) {
-        state.activeId = entry.id;
-    }
-    saveState(ctx);
-    closeForm();
-    refreshUI();
-    toast('success', `已保存「${entry.name}」`);
 }
 
 function onListClick(event) {
@@ -780,14 +1237,25 @@ function onListClick(event) {
         if (!entry) {
             return;
         }
-        if (applyEntryById(id)) {
-            toast('success', `已切换到「${entry.name}」，当前预设未改动`);
-            closePanel();
-        }
+        applyEntryById(id).then(applied => {
+            if (applied) {
+                toast('success', `已切换到「${entry.name}」，当前预设未改动`);
+                closePanel();
+            }
+        });
+    } else if (action === 'fetch-models') {
+        fetchModelsForEntryById(id);
     } else if (action === 'edit') {
         const entry = getState().entries.find(item => item.id === id);
         if (entry) {
-            openForm('edit', { id: entry.id, name: entry.name, url: entry.url });
+            openForm('edit', {
+                id: entry.id,
+                name: entry.name,
+                url: entry.url,
+                keyBound: entryHasBoundKey(entry),
+                keyHint: entry.keyHint || '',
+                field: entry.field || '',
+            });
         }
     } else if (action === 'delete') {
         armDelete(id);
@@ -795,6 +1263,38 @@ function onListClick(event) {
         confirmDelete(id);
     } else if (action === 'delete-cancel') {
         cancelPendingDelete();
+        refreshUI();
+    }
+}
+
+async function fetchModelsForEntryById(id) {
+    const ctx = getContext();
+    if (!ctx) {
+        return;
+    }
+    const state = getState(ctx);
+    const entry = state.entries.find(item => item.id === id);
+    if (!entry || fetchingModelIds.has(id)) {
+        return;
+    }
+    const snapshot = { ...entry };
+    fetchingModelIds.add(id);
+    refreshUI();
+    try {
+        const models = await fetchModelsForEntry(ctx, snapshot);
+        const latestState = getState(ctx);
+        const latestEntry = latestState.entries.find(item => item.id === id);
+        if (latestEntry) {
+            latestEntry.models = models;
+            latestEntry.modelsFetchedAt = Date.now();
+            saveState(ctx);
+            toast('success', `已拉取并保存 ${models.length} 个模型：${latestEntry.name}`);
+        }
+    } catch (error) {
+        console.warn(`[${MODULE_NAME}] 拉取模型失败`, error);
+        toast('error', `拉取模型失败：${error?.message || '请检查地址或 KEY'}`);
+    } finally {
+        fetchingModelIds.delete(id);
         refreshUI();
     }
 }
@@ -830,6 +1330,9 @@ function confirmDelete(id) {
     state.entries = state.entries.filter(item => item.id !== id);
     if (state.activeId === id) {
         state.activeId = null;
+    }
+    if (entry.secretId) {
+        deleteInactiveCustomSecret(ctx, entry.secretId);
     }
     saveState(ctx);
     cancelPendingDelete();
@@ -965,7 +1468,35 @@ function renderList(state, target, mainApi) {
         urlLine.textContent = entry.url;
         urlLine.title = entry.url;
 
-        mainButton.append(nameLine, urlLine);
+        const metaLine = document.createElement('span');
+        metaLine.className = 'st-uas-item-meta';
+
+        const keyBound = entryHasBoundKey(entry);
+        const keyTag = document.createElement('span');
+        keyTag.className = `st-uas-meta-tag${keyBound ? ' is-bound' : ''}`;
+        keyTag.textContent = keyBound
+            ? `已绑定 KEY${entry.keyHint ? `（…${entry.keyHint}）` : ''}`
+            : '未绑定 KEY';
+        keyTag.title = keyBound
+            ? '切换地址时会同时切换绑定的 KEY'
+            : '当前条目未绑定 KEY，切换时不会改动酒馆里的 KEY';
+        metaLine.appendChild(keyTag);
+
+        const fetching = fetchingModelIds.has(entry.id);
+        const models = Array.isArray(entry.models) ? entry.models : [];
+        const modelTag = document.createElement('span');
+        modelTag.className = `st-uas-meta-tag${models.length ? ' has-models' : ''}`;
+        if (fetching) {
+            modelTag.textContent = '正在拉取模型…';
+        } else if (models.length) {
+            modelTag.textContent = `已保存 ${models.length} 个模型`;
+            modelTag.title = models.slice(0, 60).join('\n') + (models.length > 60 ? `\n…共 ${models.length} 个` : '');
+        } else {
+            modelTag.textContent = '未拉取模型';
+        }
+        metaLine.appendChild(modelTag);
+
+        mainButton.append(nameLine, urlLine, metaLine);
 
         const actions = document.createElement('div');
         actions.className = 'st-uas-item-actions';
@@ -988,6 +1519,18 @@ function renderList(state, target, mainApi) {
             confirmWrap.append(question, confirmButton, cancelButton);
             actions.appendChild(confirmWrap);
         } else {
+            const fetchButton = document.createElement('button');
+            fetchButton.type = 'button';
+            fetchButton.className = 'st-uas-icon-btn';
+            fetchButton.dataset.action = 'fetch-models';
+            fetchButton.disabled = fetching;
+            fetchButton.title = fetching ? '正在拉取模型…' : '按酒馆的方式拉取并保存模型列表';
+            fetchButton.setAttribute('aria-label', `拉取模型 ${entry.name}`);
+            const fetchIcon = document.createElement('i');
+            fetchIcon.className = fetching ? 'fa-solid fa-spinner fa-spin' : 'fa-solid fa-download';
+            fetchIcon.setAttribute('aria-hidden', 'true');
+            fetchButton.appendChild(fetchIcon);
+
             const editButton = document.createElement('button');
             editButton.type = 'button';
             editButton.className = 'st-uas-icon-btn';
@@ -1010,7 +1553,7 @@ function renderList(state, target, mainApi) {
             deleteIcon.setAttribute('aria-hidden', 'true');
             deleteButton.appendChild(deleteIcon);
 
-            actions.append(editButton, deleteButton);
+            actions.append(fetchButton, editButton, deleteButton);
         }
 
         row.append(mainButton, actions);

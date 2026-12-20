@@ -114,6 +114,12 @@
     outline: none;
 }
 
+.st-uas-icon-btn:disabled {
+    opacity: 0.4;
+    cursor: default;
+    background: transparent;
+}
+
 .st-uas-body {
     flex: 1 1 auto;
     overflow-y: auto;
@@ -305,6 +311,36 @@
     opacity: 0.68;
 }
 
+.st-uas-field-note {
+    font-size: 11.5px;
+    line-height: 1.4;
+    opacity: 0.62;
+}
+
+.st-uas-clear-key {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    align-self: flex-start;
+    margin-top: 2px;
+    font-size: 12px;
+    opacity: 0.82;
+    cursor: pointer;
+    user-select: none;
+    -webkit-user-select: none;
+}
+
+.st-uas-clear-key[hidden] {
+    display: none !important;
+}
+
+.st-uas-clear-key input {
+    width: 14px;
+    height: 14px;
+    margin: 0;
+    accent-color: var(--SmartThemeQuoteColor, #e18a24);
+}
+
 .st-uas-input {
     width: 100%;
     min-height: 38px;
@@ -323,7 +359,8 @@
     border-color: var(--SmartThemeQuoteColor, #e18a24);
 }
 
-#st-uas-url-input {
+#st-uas-url-input,
+#st-uas-key-input {
     font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
     font-size: 13px;
 }
@@ -431,6 +468,43 @@
     font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
     font-size: 12px;
     opacity: 0.65;
+}
+
+.st-uas-item-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-top: 3px;
+    max-width: 100%;
+}
+
+.st-uas-meta-tag {
+    display: inline-flex;
+    align-items: center;
+    max-width: 100%;
+    min-height: 18px;
+    padding: 0 6px;
+    overflow: hidden;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.16));
+    border-radius: 999px;
+    background: rgba(128, 128, 128, 0.12);
+    font-size: 11px;
+    line-height: 1.4;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    opacity: 0.82;
+}
+
+.st-uas-meta-tag.is-bound {
+    border-color: rgba(225, 138, 36, 0.45);
+    border-color: color-mix(in srgb, var(--SmartThemeQuoteColor, #e18a24) 45%, transparent);
+    color: var(--SmartThemeQuoteColor, #e18a24);
+    opacity: 0.95;
+}
+
+.st-uas-meta-tag.has-models {
+    opacity: 0.95;
 }
 
 .st-uas-item-actions {
@@ -590,7 +664,8 @@
         font-size: 16px;
     }
 
-    #st-uas-url-input {
+    #st-uas-url-input,
+    #st-uas-key-input {
         font-size: 16px;
     }
 
@@ -604,6 +679,12 @@
 
     .st-uas-item-url {
         font-size: 12.5px;
+    }
+
+    .st-uas-meta-tag {
+        min-height: 20px;
+        padding: 0 7px;
+        font-size: 11.5px;
     }
 
     .st-uas-mini-btn {
