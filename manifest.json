@@ -1,0 +1,12 @@
+{
+    "name": "api-url-switcher",
+    "display_name": "API 地址切换",
+    "description": "保存主聊天的多个 API 地址并一键切换，只改地址不改预设；切换预设后自动恢复选中的地址。适配桌面端与移动端。",
+    "author": "api-url-switcher contributors",
+    "version": "1.0.0",
+    "loading_order": 100,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "css": "style.css"
+}

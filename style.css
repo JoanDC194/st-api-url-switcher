@@ -1,0 +1,657 @@
+/* ============================================================
+ * API 地址切换（SillyTavern 扩展）- 样式
+ * 桌面端居中弹窗 / 移动端底部抽屉，跟随酒馆主题色
+ * ============================================================ */
+
+.st-uas-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 30000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    background: rgba(0, 0, 0, 0.55);
+    -webkit-tap-highlight-color: transparent;
+}
+
+.st-uas-overlay[hidden] {
+    display: none !important;
+}
+
+.st-uas-overlay * {
+    box-sizing: border-box;
+}
+
+.st-uas-panel {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    width: min(460px, 100%);
+    max-height: min(84vh, 720px);
+    max-height: min(84dvh, 720px);
+    overflow: hidden;
+    color: var(--SmartThemeBodyColor, #dcdcd2);
+    background: var(--SmartThemeBlurTintColor, #1b1b1b);
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.18));
+    border-radius: 14px;
+    box-shadow: 0 14px 44px var(--SmartThemeShadowColor, rgba(0, 0, 0, 0.5));
+    outline: none;
+    font-family: inherit;
+    font-size: 14px;
+    line-height: 1.45;
+    text-align: left;
+}
+
+.st-uas-overlay.is-open .st-uas-panel {
+    animation: st-uas-pop 0.16s ease-out;
+}
+
+@keyframes st-uas-pop {
+    from {
+        opacity: 0;
+        transform: translateY(8px);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0);
+    }
+}
+
+.st-uas-grabber {
+    display: none;
+}
+
+.st-uas-header {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 14px 16px 10px;
+    border-bottom: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.12));
+}
+
+.st-uas-heading {
+    min-width: 0;
+}
+
+.st-uas-title {
+    font-size: 17px;
+    font-weight: 700;
+    letter-spacing: 0.3px;
+}
+
+.st-uas-subtitle {
+    margin-top: 2px;
+    font-size: 12px;
+    opacity: 0.68;
+}
+
+.st-uas-icon-btn {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: inherit;
+    opacity: 0.75;
+    font-size: 15px;
+    cursor: pointer;
+    touch-action: manipulation;
+    transition: opacity 0.15s ease, background-color 0.15s ease;
+}
+
+.st-uas-icon-btn:hover,
+.st-uas-icon-btn:focus-visible {
+    opacity: 1;
+    background: rgba(128, 128, 128, 0.18);
+    outline: none;
+}
+
+.st-uas-body {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+    padding: 12px 16px 16px;
+}
+
+.st-uas-current {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 10px 12px;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.14));
+    border-radius: 10px;
+    background: rgba(128, 128, 128, 0.12);
+    background: color-mix(in srgb, var(--SmartThemeQuoteColor, #e18a24) 7%, transparent);
+}
+
+.st-uas-info-row {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    min-width: 0;
+}
+
+.st-uas-info-label {
+    flex: 0 0 auto;
+    width: 60px;
+    font-size: 12px;
+    opacity: 0.62;
+}
+
+.st-uas-info-value {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: 13px;
+    overflow-wrap: anywhere;
+    word-break: break-all;
+}
+
+.st-uas-url {
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 12px;
+}
+
+.st-uas-hint {
+    margin-top: 6px;
+    font-size: 12px;
+    color: var(--SmartThemeQuoteColor, #e18a24);
+    word-break: break-word;
+}
+
+.st-uas-hint[hidden] {
+    display: none !important;
+}
+
+.st-uas-toggle-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-top: 10px;
+    padding: 6px 2px;
+    cursor: pointer;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-tap-highlight-color: transparent;
+}
+
+.st-uas-toggle-input {
+    position: absolute;
+    width: 0;
+    height: 0;
+    opacity: 0;
+    pointer-events: none;
+}
+
+.st-uas-toggle-ui {
+    position: relative;
+    flex: 0 0 auto;
+    width: 38px;
+    height: 22px;
+    border-radius: 999px;
+    background: rgba(128, 128, 128, 0.35);
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.18));
+    transition: background-color 0.18s ease;
+}
+
+.st-uas-toggle-ui::after {
+    content: '';
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4);
+    transition: transform 0.18s ease;
+}
+
+.st-uas-toggle-input:checked + .st-uas-toggle-ui {
+    background: var(--SmartThemeQuoteColor, #e18a24);
+}
+
+.st-uas-toggle-input:checked + .st-uas-toggle-ui::after {
+    transform: translateX(16px);
+}
+
+.st-uas-toggle-input:focus-visible + .st-uas-toggle-ui {
+    outline: 2px solid var(--SmartThemeQuoteColor, #e18a24);
+    outline-offset: 2px;
+}
+
+.st-uas-toggle-text {
+    font-size: 13px;
+    line-height: 1.35;
+}
+
+.st-uas-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 10px;
+}
+
+.st-uas-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 36px;
+    padding: 6px 12px;
+    border-radius: 9px;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.2));
+    background: rgba(128, 128, 128, 0.14);
+    color: inherit;
+    font-family: inherit;
+    font-size: 13px;
+    line-height: 1.2;
+    cursor: pointer;
+    touch-action: manipulation;
+    transition: background-color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+}
+
+.st-uas-btn:hover {
+    background: rgba(128, 128, 128, 0.24);
+}
+
+.st-uas-btn:focus-visible {
+    outline: 2px solid var(--SmartThemeQuoteColor, #e18a24);
+    outline-offset: 1px;
+}
+
+.st-uas-btn-primary {
+    border-color: var(--SmartThemeQuoteColor, #e18a24);
+    background: rgba(225, 138, 36, 0.22);
+    background: color-mix(in srgb, var(--SmartThemeQuoteColor, #e18a24) 24%, transparent);
+}
+
+.st-uas-btn-primary:hover {
+    background: rgba(225, 138, 36, 0.32);
+    background: color-mix(in srgb, var(--SmartThemeQuoteColor, #e18a24) 34%, transparent);
+}
+
+.st-uas-form {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-top: 10px;
+    padding: 12px;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.16));
+    border-radius: 10px;
+    background: rgba(128, 128, 128, 0.1);
+}
+
+.st-uas-form[hidden] {
+    display: none !important;
+}
+
+.st-uas-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.st-uas-field-label {
+    font-size: 12px;
+    opacity: 0.68;
+}
+
+.st-uas-input {
+    width: 100%;
+    min-height: 38px;
+    padding: 7px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.2));
+    background: var(--black50a, rgba(0, 0, 0, 0.35));
+    color: var(--SmartThemeBodyColor, #dcdcd2);
+    font-family: inherit;
+    font-size: 14px;
+    line-height: 1.3;
+    outline: none;
+}
+
+.st-uas-input:focus {
+    border-color: var(--SmartThemeQuoteColor, #e18a24);
+}
+
+#st-uas-url-input {
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 13px;
+}
+
+.st-uas-form-error {
+    font-size: 12px;
+    color: #ff8a80;
+}
+
+.st-uas-form-error[hidden] {
+    display: none !important;
+}
+
+.st-uas-form-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+}
+
+.st-uas-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 12px;
+}
+
+.st-uas-list[hidden] {
+    display: none !important;
+}
+
+.st-uas-item {
+    display: flex;
+    align-items: stretch;
+    gap: 6px;
+    overflow: hidden;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.14));
+    border-radius: 10px;
+    background: rgba(128, 128, 128, 0.08);
+    transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.st-uas-item:hover {
+    border-color: rgba(225, 138, 36, 0.45);
+    border-color: color-mix(in srgb, var(--SmartThemeQuoteColor, #e18a24) 45%, transparent);
+}
+
+.st-uas-item.is-active {
+    border-color: var(--SmartThemeQuoteColor, #e18a24);
+    background: rgba(225, 138, 36, 0.12);
+    background: color-mix(in srgb, var(--SmartThemeQuoteColor, #e18a24) 12%, transparent);
+}
+
+.st-uas-item-main {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    padding: 9px 10px;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font-family: inherit;
+    text-align: left;
+    cursor: pointer;
+    touch-action: manipulation;
+}
+
+.st-uas-item-main:focus-visible {
+    outline: 2px solid var(--SmartThemeQuoteColor, #e18a24);
+    outline-offset: -2px;
+}
+
+.st-uas-item-name {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    max-width: 100%;
+    font-size: 14px;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+
+.st-uas-badge {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    min-height: 18px;
+    padding: 0 6px;
+    border-radius: 999px;
+    border: 1px solid currentColor;
+    color: var(--SmartThemeQuoteColor, #e18a24);
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.4;
+}
+
+.st-uas-item-url {
+    width: 100%;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 12px;
+    opacity: 0.65;
+}
+
+.st-uas-item-actions {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 4px 6px 4px 0;
+}
+
+.st-uas-confirm {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+    font-size: 12px;
+}
+
+.st-uas-mini-btn {
+    min-height: 28px;
+    padding: 2px 7px;
+    border-radius: 6px;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.2));
+    background: rgba(128, 128, 128, 0.16);
+    color: inherit;
+    font-family: inherit;
+    font-size: 12px;
+    cursor: pointer;
+    touch-action: manipulation;
+}
+
+.st-uas-mini-btn.danger {
+    border-color: #e05555;
+    color: #ff8a80;
+}
+
+.st-uas-empty {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    margin-top: 14px;
+    padding: 18px 12px;
+    border: 1px dashed var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.2));
+    border-radius: 10px;
+    text-align: center;
+    font-size: 13px;
+    opacity: 0.72;
+}
+
+.st-uas-empty[hidden] {
+    display: none !important;
+}
+
+.st-uas-empty i {
+    margin-bottom: 2px;
+    font-size: 20px;
+    opacity: 0.7;
+}
+
+.st-uas-empty small {
+    font-size: 12px;
+    line-height: 1.4;
+    opacity: 0.8;
+}
+
+/* 魔法棒菜单入口 */
+#extensionsMenu #st_api_url_switcher_wand_item,
+#extensions_menu #st_api_url_switcher_wand_item,
+#st_api_url_switcher_wand_item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    color: var(--SmartThemeBodyColor, inherit);
+}
+
+#extensionsMenu #st_api_url_switcher_wand_item:hover,
+#extensions_menu #st_api_url_switcher_wand_item:hover {
+    opacity: 1;
+}
+
+.st-uas-wand-current {
+    max-width: 9em;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    font-size: 0.9em;
+    opacity: 0.65;
+}
+
+/* ============================ 移动端 ============================ */
+@media (max-width: 768px) {
+    .st-uas-overlay {
+        align-items: flex-end;
+        padding: 0;
+    }
+
+    .st-uas-panel {
+        width: 100%;
+        max-width: none;
+        max-height: 88vh;
+        max-height: 88dvh;
+        border-radius: 16px 16px 0 0;
+        border-left: 0;
+        border-right: 0;
+        border-bottom: 0;
+    }
+
+    .st-uas-grabber {
+        display: block;
+        flex: 0 0 auto;
+        width: 40px;
+        height: 4px;
+        margin: 8px auto 0;
+        border-radius: 999px;
+        background: var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.3));
+        opacity: 0.7;
+    }
+
+    .st-uas-header {
+        padding: 8px 16px 10px;
+    }
+
+    .st-uas-title {
+        font-size: 18px;
+    }
+
+    .st-uas-subtitle {
+        font-size: 12.5px;
+    }
+
+    .st-uas-body {
+        padding: 12px 16px calc(18px + env(safe-area-inset-bottom, 0px));
+    }
+
+    .st-uas-icon-btn {
+        width: 40px;
+        height: 40px;
+        font-size: 17px;
+    }
+
+    .st-uas-btn {
+        flex: 1 1 auto;
+        min-height: 44px;
+        padding: 8px 14px;
+        font-size: 14px;
+    }
+
+    .st-uas-toolbar .st-uas-btn {
+        flex: 1 1 130px;
+    }
+
+    .st-uas-input {
+        min-height: 44px;
+        padding: 8px 12px;
+        font-size: 16px;
+    }
+
+    #st-uas-url-input {
+        font-size: 16px;
+    }
+
+    .st-uas-item-main {
+        padding: 11px 12px;
+    }
+
+    .st-uas-item-name {
+        font-size: 15px;
+    }
+
+    .st-uas-item-url {
+        font-size: 12.5px;
+    }
+
+    .st-uas-mini-btn {
+        min-height: 36px;
+        padding: 4px 10px;
+        font-size: 13px;
+    }
+
+    .st-uas-toggle-row {
+        padding: 10px 2px;
+    }
+
+    .st-uas-toggle-ui {
+        width: 44px;
+        height: 26px;
+    }
+
+    .st-uas-toggle-ui::after {
+        width: 20px;
+        height: 20px;
+    }
+
+    .st-uas-toggle-input:checked + .st-uas-toggle-ui::after {
+        transform: translateX(18px);
+    }
+
+    .st-uas-toggle-text {
+        font-size: 14px;
+    }
+
+    .st-uas-overlay.is-open .st-uas-panel {
+        animation: st-uas-rise 0.2s ease-out;
+    }
+
+    @keyframes st-uas-rise {
+        from {
+            opacity: 0;
+            transform: translateY(24px);
+        }
+        to {
+            opacity: 1;
+            transform: translateY(0);
+        }
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .st-uas-overlay.is-open .st-uas-panel {
+        animation: none;
+    }
+}
