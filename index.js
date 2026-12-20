@@ -13,6 +13,16 @@ const OVERLAY_ID = 'st_api_url_switcher_overlay';
 
 // 1.15.0 中支持反向代理的聊天补全来源；优先从页面 data-source 自动识别，兼容后续版本新增来源
 const REVERSE_PROXY_FALLBACK_SOURCES = ['openai', 'claude', 'mistralai', 'makersuite', 'vertexai', 'deepseek', 'xai'];
+const MODEL_SETTING_CONFIG = {
+    custom: { setting: 'custom_model', selector: '#custom_model_id' },
+    openai: { setting: 'openai_model', selector: '#model_openai_select' },
+    claude: { setting: 'claude_model', selector: '#model_claude_select' },
+    makersuite: { setting: 'google_model', selector: '#model_google_select' },
+    vertexai: { setting: 'vertexai_model', selector: '#model_vertexai_select' },
+    deepseek: { setting: 'deepseek_model', selector: '#model_deepseek_select' },
+    xai: { setting: 'xai_model', selector: '#model_xai_select' },
+    mistralai: { setting: 'mistralai_model', selector: '#model_mistralai_select' },
+};
 // 酒馆状态检查接口能返回模型列表的反向代理来源（Claude / Vertex AI 在酒馆里本身不提供模型拉取）
 const FETCHABLE_REVERSE_PROXY_SOURCES = ['openai', 'mistralai', 'makersuite', 'deepseek', 'xai'];
 const CUSTOM_SECRET_KEY = 'api_key_custom';
@@ -344,6 +354,88 @@ function getEntryModelName(entry) {
     return models[0] || '';
 }
 
+function getEntrySource(entry) {
+    if (entry?.source) {
+        return entry.source;
+    }
+    return entry?.field === 'custom_url' ? 'custom' : '';
+}
+
+function getModelConfigForTarget(entry, target) {
+    if (!target?.supported) {
+        return null;
+    }
+    const entrySource = getEntrySource(entry);
+    if (entrySource && target.source && entrySource !== target.source) {
+        return null;
+    }
+    return MODEL_SETTING_CONFIG[entrySource || target.source] || null;
+}
+
+function getCurrentModelForTarget(ctx, target) {
+    const config = MODEL_SETTING_CONFIG[target?.source] || null;
+    if (!config) {
+        return '';
+    }
+    const input = document.querySelector(config.selector);
+    if (input && typeof input.value === 'string' && input.value.trim()) {
+        return input.value.trim();
+    }
+    const value = getOaiSettings(ctx)?.[config.setting];
+    return typeof value === 'string' ? value.trim() : '';
+}
+
+function applyEntryModel(ctx, entry, target) {
+    const model = getEntryModelName(entry);
+    if (!model) {
+        return { ok: true, skipped: true };
+    }
+    const config = getModelConfigForTarget(entry, target);
+    if (!config) {
+        return { ok: true, skipped: true };
+    }
+    const oai = getOaiSettings(ctx);
+    if (oai) {
+        oai[config.setting] = model;
+    }
+    const input = document.querySelector(config.selector);
+    if (input) {
+        if (input instanceof HTMLSelectElement && !Array.from(input.options).some(option => option.value === model)) {
+            const option = document.createElement('option');
+            option.value = model;
+            option.textContent = model;
+            input.appendChild(option);
+        }
+        if ('value' in input && input.value !== model) {
+            input.value = model;
+        }
+        try {
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+        } catch {
+            // 忽略
+        }
+        try {
+            input.dispatchEvent(new Event('change', { bubbles: true }));
+        } catch {
+            // 忽略
+        }
+    }
+    if (config.setting === 'custom_model') {
+        const select = document.getElementById('model_custom_select');
+        if (select instanceof HTMLSelectElement
+            && select.value !== model
+            && Array.from(select.options).some(option => option.value === model)) {
+            select.value = model;
+            try {
+                select.dispatchEvent(new Event('change', { bubbles: true }));
+            } catch {
+                // 忽略
+            }
+        }
+    }
+    return { ok: true, applied: true };
+}
+
 async function readCustomSecretState(ctx) {
     try {
         const response = await fetch('/api/secrets/read', {
@@ -641,8 +733,17 @@ async function applyEntryById(id, options = {}) {
         toast('warning', keyResult.reason === 'missing'
             ? `已切换地址，但「${entry.name}」绑定的 KEY 在酒馆里不存在，请重新编辑绑定`
             : `已切换地址，但「${entry.name}」的 KEY 切换失败，请检查酒馆连接`);
-    } else if (fieldMismatch && entryHasBoundKey(entry) && !options.silent) {
-        toast('info', `地址已切换；该条目的 KEY 属于另一种 API 类型，未自动切换 KEY`);
+    } else if (fieldMismatch && !options.silent) {
+        const mismatchParts = [];
+        if (entryHasBoundKey(entry)) {
+            mismatchParts.push('KEY');
+        }
+        if (getEntryModelName(entry)) {
+            mismatchParts.push('模型');
+        }
+        if (mismatchParts.length) {
+            toast('info', `地址已切换；该条目的 ${mismatchParts.join(' 和 ')} 属于另一种 API 类型，未自动切换`);
+        }
     }
 
     const latestState = getState(ctx);
@@ -668,6 +769,9 @@ async function applyEntryById(id, options = {}) {
         if (input) {
             input.value = url;
             input.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        if (options.applyModel !== false) {
+            applyEntryModel(ctx, latestEntry, target);
         }
     } catch (error) {
         console.warn(`[${MODULE_NAME}] 应用地址失败`, error);
@@ -731,7 +835,7 @@ function restoreActiveUrl() {
     if (urlMatches && !keyApplicable) {
         return;
     }
-    applyEntryById(entry.id, { reconnect: !urlMatches, silent: true }).catch(error => {
+    applyEntryById(entry.id, { reconnect: !urlMatches, silent: true, applyModel: false }).catch(error => {
         console.warn(`[${MODULE_NAME}] 恢复地址失败`, error);
     });
 }
@@ -1357,6 +1461,7 @@ async function onSubmitForm(event) {
         }
 
         const entry = existing || { id: createId(), name, url };
+        const oldModel = existing ? getEntryModelName(existing) : '';
         const wasActive = !!existing && state.activeId === entry.id;
         const urlChanged = !!existing && normalizeUrl(existing.url) !== url;
         const willBeCurrent = target.supported && !!current && normalizeUrl(current) === url;
@@ -1435,6 +1540,13 @@ async function onSubmitForm(event) {
                     : (getEntryModelName(entry) || entry.models[0]);
             }
         }
+        if (!getEntryModelName(entry) && willBeCurrent && target.supported) {
+            const currentModel = getCurrentModelForTarget(ctx, target);
+            if (currentModel) {
+                entry.model = currentModel;
+            }
+        }
+        const modelChanged = getEntryModelName(entry) !== oldModel;
 
         if (!existing) {
             state.entries.push(entry);
@@ -1447,7 +1559,7 @@ async function onSubmitForm(event) {
         saveState(ctx);
         closeForm();
 
-        const shouldApply = willBeCurrent && (urlChanged || keyChanged || !existing);
+        const shouldApply = willBeCurrent && (urlChanged || keyChanged || modelChanged || !existing);
         if (shouldApply) {
             const applied = await applyEntryById(entry.id, { reconnect: urlChanged || keyChanged });
             if (applied) {
@@ -1455,14 +1567,18 @@ async function onSubmitForm(event) {
                     toast('success', '已保存修改并切换到新地址，预设未改动');
                 } else if (keyChanged) {
                     toast('success', '已保存修改并应用新的 KEY');
+                } else if (modelChanged) {
+                    toast('success', '已保存修改并应用新的模型');
                 } else {
                     toast('success', `已保存「${entry.name}」`);
                 }
             }
-        } else if (wasActive && (urlChanged || keyChanged)) {
-            const applied = await applyEntryById(entry.id);
+        } else if (wasActive && (urlChanged || keyChanged || modelChanged)) {
+            const applied = await applyEntryById(entry.id, { reconnect: urlChanged || keyChanged });
             if (applied) {
-                toast('success', urlChanged ? '已保存修改并切换到新地址，预设未改动' : '已保存修改并应用新的 KEY');
+                toast('success', urlChanged
+                    ? '已保存修改并切换到新地址，预设未改动'
+                    : (keyChanged ? '已保存修改并应用新的 KEY' : '已保存修改并应用新的模型'));
             }
         } else {
             refreshUI();
