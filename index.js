@@ -48,7 +48,12 @@ let charactersLoaded = false;
 let characterReadInProgress = false;
 let expandedCharacterAvatar = null;
 let pendingCharacterBindFocus = '';
+let bindingEditState = null;
 const originalCharacterWorlds = new Map();
+const originalCharacterExtras = new Map();
+const collapsedCharacterMeta = new Set();
+let worldInfoModulePromise = null;
+let worldInfoRuntimeRoot = null;
 
 /* ---------------------------- 基础工具 ---------------------------- */
 
@@ -277,13 +282,35 @@ function normalizeCharacterBinding(raw) {
         return null;
     }
     const binding = {};
-    if (typeof raw.worldBook === 'string' && raw.worldBook.trim()) {
-        binding.worldBook = raw.worldBook.trim();
+    const worlds = [];
+    if (Array.isArray(raw.worldBooks)) {
+        for (const item of raw.worldBooks) {
+            if (typeof item === 'string' && item.trim()) {
+                worlds.push(item.trim());
+            }
+        }
+    } else if (typeof raw.worldBook === 'string' && raw.worldBook.trim()) {
+        worlds.push(raw.worldBook.trim());
+    }
+    const uniqueWorlds = [...new Set(worlds)];
+    if (uniqueWorlds.length) {
+        binding.worldBooks = uniqueWorlds;
     }
     if (typeof raw.preset === 'string' && raw.preset.trim()) {
         binding.preset = raw.preset.trim();
     }
     return Object.keys(binding).length ? binding : null;
+}
+
+function cloneCharacterBinding(binding) {
+    const copy = {};
+    if (Array.isArray(binding?.worldBooks) && binding.worldBooks.length) {
+        copy.worldBooks = [...binding.worldBooks];
+    }
+    if (typeof binding?.preset === 'string' && binding.preset.trim()) {
+        copy.preset = binding.preset.trim();
+    }
+    return copy;
 }
 
 function normalizeCharacterBindings(raw) {
@@ -1042,6 +1069,13 @@ function getCharacterRegexScripts(character) {
     return Array.isArray(scripts) ? scripts.filter(script => script && typeof script === 'object') : [];
 }
 
+function getCharacterTags(character) {
+    const raw = Array.isArray(character?.data?.tags)
+        ? character.data.tags
+        : (Array.isArray(character?.tags) ? character.tags : []);
+    return [...new Set(raw.map(tag => String(tag ?? '').trim()).filter(Boolean))];
+}
+
 function getCharacterCardWorld(character, avatar) {
     if (avatar && originalCharacterWorlds.has(avatar)) {
         return originalCharacterWorlds.get(avatar) || '';
@@ -1060,15 +1094,29 @@ function updateCharacterBinding(ctx, avatar, patch) {
     }
     const state = getState(ctx);
     const current = { ...(state.characterBindings?.[avatar] || {}) };
-    for (const key of ['worldBook', 'preset']) {
-        if (!(key in patch)) {
-            continue;
-        }
-        const value = typeof patch[key] === 'string' ? patch[key].trim() : '';
-        if (value) {
-            current[key] = value;
+    if ('worldBooks' in patch) {
+        const rawList = Array.isArray(patch.worldBooks) ? patch.worldBooks : [];
+        const worlds = [...new Set(rawList.map(value => String(value ?? '').trim()).filter(Boolean))];
+        if (worlds.length) {
+            current.worldBooks = worlds;
         } else {
-            delete current[key];
+            delete current.worldBooks;
+        }
+    }
+    if ('worldBook' in patch) {
+        const value = typeof patch.worldBook === 'string' ? patch.worldBook.trim() : '';
+        if (value) {
+            current.worldBooks = [value];
+        } else {
+            delete current.worldBooks;
+        }
+    }
+    if ('preset' in patch) {
+        const value = typeof patch.preset === 'string' ? patch.preset.trim() : '';
+        if (value) {
+            current.preset = value;
+        } else {
+            delete current.preset;
         }
     }
     if (Object.keys(current).length) {
@@ -1080,34 +1128,187 @@ function updateCharacterBinding(ctx, avatar, patch) {
     return current;
 }
 
-// 只切换当前运行期的世界书引用，不调用角色保存接口，不修改角色卡文件
-function applyCharacterWorldBook(ctx, character) {
+function stripAvatarExtension(avatar) {
+    return String(avatar || '').replace(/\.[^/.]+$/, '');
+}
+
+function loadWorldInfoModule() {
+    if (!worldInfoModulePromise) {
+        const candidates = [];
+        try {
+            candidates.push(new URL('../../../world-info.js', import.meta.url).href);
+        } catch {
+            // 忽略
+        }
+        try {
+            candidates.push(new URL('/scripts/world-info.js', location.origin).href);
+        } catch {
+            // 忽略
+        }
+        worldInfoModulePromise = (async () => {
+            for (const url of candidates) {
+                try {
+                    const mod = await import(url);
+                    if (mod && typeof mod.getWorldInfoSettings === 'function') {
+                        return mod;
+                    }
+                } catch {
+                    // 尝试下一个候选地址
+                }
+            }
+            return null;
+        })();
+    }
+    return worldInfoModulePromise;
+}
+
+async function ensureWorldInfoRuntime() {
+    if (worldInfoRuntimeRoot) {
+        return worldInfoRuntimeRoot;
+    }
+    const mod = await loadWorldInfoModule();
+    if (mod?.getWorldInfoSettings) {
+        try {
+            const settings = mod.getWorldInfoSettings();
+            const root = settings?.world_info;
+            if (root && typeof root === 'object') {
+                worldInfoRuntimeRoot = root;
+            }
+        } catch (error) {
+            console.warn(`[${MODULE_NAME}] 读取运行期世界书设置失败`, error);
+        }
+    }
+    return worldInfoRuntimeRoot;
+}
+
+function findLiveCharLoreExtraBooks(avatar) {
+    const fileName = stripAvatarExtension(avatar);
+    if (!fileName) {
+        return [];
+    }
+    const charLore = Array.isArray(worldInfoRuntimeRoot?.charLore) ? worldInfoRuntimeRoot.charLore : [];
+    const entry = charLore.find(item => item && item.name === fileName);
+    if (!Array.isArray(entry?.extraBooks)) {
+        return [];
+    }
+    return [...new Set(entry.extraBooks.map(value => String(value ?? '').trim()).filter(Boolean))];
+}
+
+function getOriginalCharacterExtras(avatar) {
+    if (!avatar) {
+        return [];
+    }
+    if (originalCharacterExtras.has(avatar)) {
+        return (originalCharacterExtras.get(avatar) || []).slice();
+    }
+    return findLiveCharLoreExtraBooks(avatar);
+}
+
+function snapshotCharacterWorldState(avatar, character) {
+    if (!avatar) {
+        return;
+    }
+    if (!originalCharacterWorlds.has(avatar)) {
+        originalCharacterWorlds.set(avatar, typeof character?.data?.extensions?.world === 'string' ? character.data.extensions.world : '');
+    }
+    if (!originalCharacterExtras.has(avatar)) {
+        originalCharacterExtras.set(avatar, findLiveCharLoreExtraBooks(avatar));
+    }
+}
+
+function setRuntimeCharLoreExtras(avatar, extras) {
+    const fileName = stripAvatarExtension(avatar);
+    if (!fileName || !worldInfoRuntimeRoot) {
+        return false;
+    }
+    const next = [...new Set(extras.map(value => String(value ?? '').trim()).filter(Boolean))];
+    const charLore = Array.isArray(worldInfoRuntimeRoot.charLore) ? worldInfoRuntimeRoot.charLore : [];
+    const index = charLore.findIndex(item => item && item.name === fileName);
+    if (!next.length) {
+        if (index !== -1) {
+            charLore.splice(index, 1);
+        }
+    } else if (index === -1) {
+        charLore.push({ name: fileName, extraBooks: next });
+    } else {
+        charLore[index] = { ...charLore[index], extraBooks: next };
+    }
+    worldInfoRuntimeRoot.charLore = charLore;
+    return true;
+}
+
+function getCharacterDefaultWorlds(character) {
+    const avatar = character?.avatar || '';
+    const primary = getCharacterCardWorld(character, avatar);
+    const extras = getOriginalCharacterExtras(avatar);
+    return [...new Set([primary, ...extras].map(value => String(value ?? '').trim()).filter(Boolean))];
+}
+
+function getEffectiveWorldsForCharacter(ctx, character) {
+    const avatar = character?.avatar || '';
+    const binding = avatar ? (getState(ctx).characterBindings?.[avatar] || {}) : {};
+    const defaults = getCharacterDefaultWorlds(character);
+    const boundWorlds = Array.isArray(binding.worldBooks)
+        ? [...new Set(binding.worldBooks.map(value => String(value ?? '').trim()).filter(Boolean))]
+        : [];
+    if (boundWorlds.length) {
+        return { worlds: boundWorlds, bound: true, defaults };
+    }
+    return { worlds: defaults, bound: false, defaults };
+}
+
+// 只切换当前运行期的世界书引用和追加书，不保存角色卡或酒馆设置
+async function applyCharacterWorldBook(ctx, character) {
     if (!character || typeof character !== 'object') {
-        return { effectiveWorld: '', cardWorld: '', bound: false, overridden: false };
+        return { effectiveWorlds: [], effectiveWorld: '', cardWorld: '', bound: false, overridden: false };
     }
     const avatar = character.avatar || '';
-    if (avatar && !originalCharacterWorlds.has(avatar)) {
-        originalCharacterWorlds.set(avatar, typeof character.data?.extensions?.world === 'string' ? character.data.extensions.world : '');
-    }
+    await ensureWorldInfoRuntime();
+    snapshotCharacterWorldState(avatar, character);
     const cardWorld = getCharacterCardWorld(character, avatar);
-    const binding = avatar ? (getState(ctx).characterBindings?.[avatar] || {}) : {};
-    const boundWorld = binding.worldBook || '';
-    const effectiveWorld = boundWorld || cardWorld;
+    const effectiveInfo = getEffectiveWorldsForCharacter(ctx, character);
+    const effectiveWorlds = effectiveInfo.worlds;
     if (!character.data || typeof character.data !== 'object') {
         character.data = {};
     }
     if (!character.data.extensions || typeof character.data.extensions !== 'object') {
         character.data.extensions = {};
     }
-    if (character.data.extensions.world !== effectiveWorld) {
-        character.data.extensions.world = effectiveWorld;
+    const primary = effectiveWorlds[0] || '';
+    if (character.data.extensions.world !== primary) {
+        character.data.extensions.world = primary;
     }
+    setRuntimeCharLoreExtras(avatar, effectiveWorlds.slice(1));
     return {
-        effectiveWorld,
+        effectiveWorlds,
+        effectiveWorld: primary,
         cardWorld,
-        bound: !!boundWorld,
-        overridden: !!boundWorld && boundWorld !== cardWorld,
+        bound: effectiveInfo.bound,
+        overridden: effectiveInfo.bound,
     };
+}
+
+function restoreCharacterRuntimeWorlds(avatar) {
+    if (!avatar) {
+        return;
+    }
+    const ctx = getContext();
+    const character = findCharacterByAvatar(ctx, avatar);
+    if (!character) {
+        return;
+    }
+    if (originalCharacterWorlds.has(avatar)) {
+        if (!character.data || typeof character.data !== 'object') {
+            character.data = {};
+        }
+        if (!character.data.extensions || typeof character.data.extensions !== 'object') {
+            character.data.extensions = {};
+        }
+        character.data.extensions.world = originalCharacterWorlds.get(avatar) || '';
+    }
+    if (originalCharacterExtras.has(avatar)) {
+        setRuntimeCharLoreExtras(avatar, originalCharacterExtras.get(avatar) || []);
+    }
 }
 
 function applyCharacterRegex(ctx, character) {
@@ -1167,6 +1368,32 @@ function applyCharacterPreset(ctx, character) {
     return { applied: true, missing: false, presetName };
 }
 
+function restorePresetOptionValue(value) {
+    const select = document.getElementById('settings_preset_openai');
+    if (!(select instanceof HTMLSelectElement) || value === undefined || value === null) {
+        return false;
+    }
+    if (select.value === value) {
+        return true;
+    }
+    const option = Array.from(select.options).find(item => item.value === value);
+    if (!option) {
+        return false;
+    }
+    select.value = option.value;
+    try {
+        select.dispatchEvent(new Event('input', { bubbles: true }));
+    } catch {
+        // 忽略
+    }
+    try {
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+    } catch {
+        // 忽略
+    }
+    return true;
+}
+
 async function readLocalCharacters() {
     if (characterReadInProgress) {
         return;
@@ -1178,6 +1405,7 @@ async function readLocalCharacters() {
     characterReadInProgress = true;
     refreshUI();
     try {
+        await ensureWorldInfoRuntime();
         let list = getCharacterList(ctx);
         if (!list.length && typeof ctx.getCharacters === 'function') {
             try {
@@ -1205,6 +1433,7 @@ async function readLocalCharacters() {
         charactersLoaded = true;
         expandedCharacterAvatar = null;
         pendingCharacterBindFocus = '';
+        bindingEditState = null;
         toast('success', `已读取 ${loadedCount} 张本地角色卡`);
     } finally {
         characterReadInProgress = false;
@@ -1227,6 +1456,7 @@ async function switchCharacterTo(avatar) {
         toast('error', '当前酒馆版本不支持切换角色');
         return;
     }
+    const previousAvatar = getCurrentCharacterAvatar(ctx);
     try {
         await ctx.selectCharacterById(index, { switchMenu: false });
     } catch (error) {
@@ -1259,7 +1489,13 @@ async function switchCharacterTo(avatar) {
         return;
     }
 
-    const worldResult = applyCharacterWorldBook(afterCtx, character);
+    expandedCharacterAvatar = null;
+    pendingCharacterBindFocus = '';
+    bindingEditState = null;
+    if (previousAvatar && previousAvatar !== avatar) {
+        restoreCharacterRuntimeWorlds(previousAvatar);
+    }
+    const worldResult = await applyCharacterWorldBook(afterCtx, character);
     const regexResult = applyCharacterRegex(afterCtx, character);
     const presetResult = applyCharacterPreset(afterCtx, character);
 
@@ -1267,8 +1503,8 @@ async function switchCharacterTo(avatar) {
         toast('warning', `预设「${presetResult.presetName}」不存在，未切换预设`);
     }
     const summary = [`已切换到「${character.name || avatar}」`];
-    if (worldResult.effectiveWorld) {
-        summary.push(`世界书：${worldResult.effectiveWorld}`);
+    if (worldResult.effectiveWorlds.length) {
+        summary.push(`世界书：${worldResult.effectiveWorlds.join(' | ')}`);
     }
     if (regexResult.count) {
         summary.push(`正则 ${regexResult.count} 条自动启用`);
@@ -1387,7 +1623,7 @@ function ensurePanel() {
                         </button>
                         <span class="st-uas-char-status" id="st-uas-char-status">点击读取本地角色卡</span>
                     </div>
-                    <div class="st-uas-field-note st-uas-char-note">读取后自动匹配角色卡默认世界书与角色卡正则；可点「绑定世界书栏目 / 绑定预设」设置切换模板，不会修改角色卡。</div>
+                    <div class="st-uas-field-note st-uas-char-note">读取后自动匹配角色卡默认世界书、自带标签与角色卡正则；可点「绑定世界书栏目（可多选）/ 绑定预设」设置切换模板，不会修改角色卡。</div>
                     <div class="st-uas-char-list" id="st-uas-char-list" hidden></div>
                     <div class="st-uas-empty st-uas-char-empty" id="st-uas-char-empty">
                         <i class="fa-solid fa-user-group" aria-hidden="true"></i>
@@ -2140,6 +2376,49 @@ function confirmDelete(id) {
     toast('success', `已删除「${entry.name}」`);
 }
 
+function createCharacterMetaRow(labelText, rowClass = '') {
+    const rowEl = document.createElement('div');
+    rowEl.className = `st-uas-char-meta-row${rowClass ? ` ${rowClass}` : ''}`;
+    const labelEl = document.createElement('span');
+    labelEl.className = 'st-uas-char-meta-label';
+    labelEl.textContent = `${labelText}：`;
+    const valueEl = document.createElement('span');
+    valueEl.className = 'st-uas-char-meta-value';
+    rowEl.append(labelEl, valueEl);
+    return { rowEl, valueEl };
+}
+
+function updateCharacterMetaFold(row, avatar) {
+    const meta = row.querySelector('.st-uas-char-meta');
+    const foldButton = row.querySelector('.st-uas-char-fold-btn');
+    if (!meta || !foldButton) {
+        return;
+    }
+    const wasCollapsed = collapsedCharacterMeta.has(avatar);
+    row.classList.remove('is-meta-collapsed');
+    const lineHeight = parseFloat(getComputedStyle(meta).lineHeight) || 18;
+    const fullHeight = Math.max(meta.getBoundingClientRect().height, meta.scrollHeight);
+    if (!fullHeight) {
+        foldButton.hidden = true;
+        if (wasCollapsed) {
+            row.classList.add('is-meta-collapsed');
+        }
+        return;
+    }
+    const exceedsFourLines = fullHeight > lineHeight * 4 + 1;
+    if (!exceedsFourLines) {
+        foldButton.hidden = true;
+        row.classList.remove('is-meta-collapsed');
+        return;
+    }
+    foldButton.hidden = false;
+    foldButton.textContent = wasCollapsed ? '展开' : '折叠';
+    foldButton.setAttribute('aria-expanded', wasCollapsed ? 'false' : 'true');
+    if (wasCollapsed) {
+        row.classList.add('is-meta-collapsed');
+    }
+}
+
 function renderCharacterList(ctx, state) {
     const listEl = document.getElementById('st-uas-char-list');
     const emptyEl = document.getElementById('st-uas-char-empty');
@@ -2207,8 +2486,10 @@ function renderCharacterList(ctx, state) {
         const name = character.name || avatar || '未命名角色';
         const binding = avatar ? (state.characterBindings?.[avatar] || {}) : {};
         const isCurrent = !!currentAvatar && avatar === currentAvatar;
-        const cardWorld = getCharacterCardWorld(character, avatar);
         const regexScripts = getCharacterRegexScripts(character);
+        const tags = getCharacterTags(character);
+        const worldInfo = getEffectiveWorldsForCharacter(ctx, character);
+        const boundWorlds = Array.isArray(binding.worldBooks) ? binding.worldBooks : [];
 
         const row = document.createElement('article');
         row.className = `st-uas-char-item${isCurrent ? ' is-active' : ''}`;
@@ -2237,18 +2518,25 @@ function renderCharacterList(ctx, state) {
             avatarBox.appendChild(image);
         }
 
-        const mainButton = document.createElement('button');
-        mainButton.type = 'button';
-        mainButton.className = 'st-uas-char-main';
-        mainButton.dataset.action = 'switch-character';
-        mainButton.title = '点击切换到该角色，并应用绑定模板';
+        const info = document.createElement('div');
+        info.className = 'st-uas-char-info';
+        info.dataset.action = 'switch-character';
+        info.title = '点击切换到该角色，并应用绑定模板';
 
-        const nameLine = document.createElement('span');
+        const nameLine = document.createElement('div');
         nameLine.className = 'st-uas-char-name-line';
-        const nameText = document.createElement('span');
-        nameText.className = 'st-uas-char-name';
-        nameText.textContent = name;
-        nameLine.appendChild(nameText);
+        const nameButton = document.createElement('button');
+        nameButton.type = 'button';
+        nameButton.className = 'st-uas-char-name';
+        nameButton.dataset.action = 'switch-character';
+        nameButton.textContent = name;
+        nameLine.appendChild(nameButton);
+        for (const tag of tags) {
+            const tagEl = document.createElement('span');
+            tagEl.className = 'st-uas-char-tag';
+            tagEl.textContent = tag;
+            nameLine.appendChild(tagEl);
+        }
         if (isCurrent) {
             const badge = document.createElement('span');
             badge.className = 'st-uas-badge';
@@ -2256,19 +2544,49 @@ function renderCharacterList(ctx, state) {
             nameLine.appendChild(badge);
         }
 
-        const worldText = binding.worldBook
-            ? `世界书：${binding.worldBook}（模板绑定）`
-            : (cardWorld ? `世界书：${cardWorld}（角色卡默认）` : '世界书：无');
-        const regexText = regexScripts.length ? `正则：自动读取 ${regexScripts.length} 条` : '正则：无';
-        const presetText = binding.preset ? `预设：${binding.preset}（模板绑定）` : '预设：跟随当前';
+        const metaEl = document.createElement('div');
+        metaEl.className = 'st-uas-char-meta';
 
-        const metaLine = document.createElement('span');
-        metaLine.className = 'st-uas-char-meta';
-        metaLine.textContent = `${worldText} · ${regexText} · ${presetText}`;
-        metaLine.title = metaLine.textContent;
+        const worldRow = createCharacterMetaRow('世界书', worldInfo.bound ? 'is-bound' : '');
+        if (worldInfo.worlds.length) {
+            worldInfo.worlds.forEach((worldName, index) => {
+                if (index > 0) {
+                    const separator = document.createElement('span');
+                    separator.className = 'st-uas-char-meta-sep';
+                    separator.setAttribute('aria-hidden', 'true');
+                    worldRow.valueEl.appendChild(separator);
+                }
+                const worldEl = document.createElement('span');
+                worldEl.className = 'st-uas-char-world-item';
+                worldEl.textContent = worldName;
+                worldRow.valueEl.appendChild(worldEl);
+            });
+        } else {
+            const emptyWorld = document.createElement('span');
+            emptyWorld.className = 'st-uas-char-world-empty';
+            emptyWorld.textContent = '无';
+            worldRow.valueEl.appendChild(emptyWorld);
+        }
+        worldRow.valueEl.title = worldInfo.worlds.join(' | ');
 
-        mainButton.append(nameLine, metaLine);
-        top.append(avatarBox, mainButton);
+        const regexRow = createCharacterMetaRow('正则');
+        regexRow.valueEl.textContent = regexScripts.length ? `自动读取 ${regexScripts.length} 条` : '无';
+
+        const presetRow = createCharacterMetaRow('预设', binding.preset ? 'is-bound' : '');
+        presetRow.valueEl.textContent = binding.preset || '跟随当前';
+
+        metaEl.append(worldRow.rowEl, regexRow.rowEl, presetRow.rowEl);
+
+        const foldButton = document.createElement('button');
+        foldButton.type = 'button';
+        foldButton.className = 'st-uas-char-fold-btn';
+        foldButton.dataset.action = 'toggle-char-fold';
+        foldButton.hidden = true;
+        foldButton.textContent = '折叠';
+        foldButton.setAttribute('aria-expanded', 'true');
+
+        info.append(nameLine, metaEl, foldButton);
+        top.append(avatarBox, info);
         row.appendChild(top);
 
         const actions = document.createElement('div');
@@ -2292,33 +2610,39 @@ function renderCharacterList(ctx, state) {
         bindPanel.className = 'st-uas-char-bind';
         bindPanel.hidden = expandedCharacterAvatar !== avatar;
 
-        const worldField = document.createElement('label');
+        const worldField = document.createElement('div');
         worldField.className = 'st-uas-field';
         const worldLabel = document.createElement('span');
         worldLabel.className = 'st-uas-field-label';
-        worldLabel.textContent = '世界书';
-        const worldSelect = document.createElement('select');
-        worldSelect.className = 'st-uas-input st-uas-select';
-        worldSelect.dataset.role = 'char-world-select';
-        const autoWorldOption = document.createElement('option');
-        autoWorldOption.value = '';
-        autoWorldOption.textContent = cardWorld ? `跟随角色卡（${cardWorld}）` : '跟随角色卡（未设置世界书）';
-        worldSelect.appendChild(autoWorldOption);
-        for (const worldName of worldNames) {
-            const option = document.createElement('option');
-            option.value = worldName;
-            option.textContent = worldName;
-            worldSelect.appendChild(option);
+        worldLabel.textContent = '世界书（可多选）';
+        const worldChecklist = document.createElement('div');
+        worldChecklist.className = 'st-uas-world-checklist';
+        const worldChoices = [...worldNames];
+        for (const boundWorld of boundWorlds) {
+            if (boundWorld && !worldChoices.includes(boundWorld)) {
+                worldChoices.push(boundWorld);
+            }
         }
-        if (binding.worldBook && !worldNames.includes(binding.worldBook)) {
-            const option = document.createElement('option');
-            option.value = binding.worldBook;
-            option.textContent = `${binding.worldBook}（当前不存在）`;
-            option.disabled = true;
-            worldSelect.appendChild(option);
+        if (!worldChoices.length) {
+            const emptyChoice = document.createElement('span');
+            emptyChoice.className = 'st-uas-field-note';
+            emptyChoice.textContent = '暂无可选世界书';
+            worldChecklist.appendChild(emptyChoice);
         }
-        worldSelect.value = binding.worldBook || '';
-        worldField.append(worldLabel, worldSelect);
+        for (const worldName of worldChoices) {
+            const checkLabel = document.createElement('label');
+            checkLabel.className = 'st-uas-world-check';
+            const checkbox = document.createElement('input');
+            checkbox.type = 'checkbox';
+            checkbox.value = worldName;
+            checkbox.dataset.role = 'char-world-checkbox';
+            checkbox.checked = boundWorlds.includes(worldName);
+            const checkText = document.createElement('span');
+            checkText.textContent = worldNames.includes(worldName) ? worldName : `${worldName}（当前不存在）`;
+            checkLabel.append(checkbox, checkText);
+            worldChecklist.appendChild(checkLabel);
+        }
+        worldField.append(worldLabel, worldChecklist);
 
         const presetField = document.createElement('label');
         presetField.className = 'st-uas-field';
@@ -2348,25 +2672,70 @@ function renderCharacterList(ctx, state) {
         presetSelect.value = binding.preset || '';
         presetField.append(presetLabel, presetSelect);
 
+        const bindFooter = document.createElement('div');
+        bindFooter.className = 'st-uas-char-bind-footer';
         const bindNote = document.createElement('div');
         bindNote.className = 'st-uas-field-note st-uas-char-bind-note';
-        bindNote.textContent = '只作为快速切换模板，不会把世界书或预设写进角色卡。';
+        bindNote.textContent = '更改默认自动保存；点击「取消」恢复打开面板前的绑定。不会写入角色卡。';
+        const cancelButton = document.createElement('button');
+        cancelButton.type = 'button';
+        cancelButton.className = 'st-uas-btn st-uas-btn-small st-uas-btn-cancel';
+        cancelButton.dataset.action = 'cancel-char-bind';
+        cancelButton.textContent = '取消';
+        bindFooter.append(bindNote, cancelButton);
 
-        bindPanel.append(worldField, presetField, bindNote);
+        bindPanel.append(worldField, presetField, bindFooter);
         row.appendChild(bindPanel);
         listEl.appendChild(row);
+        updateCharacterMetaFold(row, avatar);
 
         if (bindPanel.hidden === false && pendingCharacterBindFocus) {
-            const focusSelect = pendingCharacterBindFocus === 'preset' ? presetSelect : worldSelect;
+            const focusTarget = pendingCharacterBindFocus === 'preset'
+                ? presetSelect
+                : worldChecklist.querySelector('input[data-role="char-world-checkbox"]') || presetSelect;
             pendingCharacterBindFocus = '';
             requestAnimationFrame(() => {
                 try {
-                    focusSelect.focus({ preventScroll: true });
+                    focusTarget.focus({ preventScroll: true });
                 } catch {
                     // 忽略
                 }
             });
         }
+    }
+}
+
+async function cancelCharacterBindingEdit(avatar) {
+    const ctx = getContext();
+    if (!ctx) {
+        return;
+    }
+    const edit = bindingEditState && bindingEditState.avatar === avatar ? bindingEditState : null;
+    if (edit) {
+        const state = getState(ctx);
+        const snapshot = cloneCharacterBinding(edit.binding);
+        if (Object.keys(snapshot).length) {
+            state.characterBindings[avatar] = snapshot;
+        } else {
+            delete state.characterBindings[avatar];
+        }
+        saveState(ctx);
+        const character = findCharacterByAvatar(ctx, avatar);
+        if (character && getCurrentCharacterAvatar(ctx) === avatar) {
+            await applyCharacterWorldBook(ctx, character);
+            if (snapshot.preset) {
+                applyCharacterPreset(ctx, character);
+            } else if (edit.presetOptionValue !== undefined) {
+                restorePresetOptionValue(edit.presetOptionValue);
+            }
+        }
+    }
+    bindingEditState = null;
+    expandedCharacterAvatar = null;
+    pendingCharacterBindFocus = '';
+    refreshUI();
+    if (edit?.dirty) {
+        toast('info', '已取消编辑，未保存本次更改');
     }
 }
 
@@ -2386,6 +2755,19 @@ async function onCharacterListClick(event) {
         await switchCharacterTo(avatar);
         return;
     }
+    if (action === 'toggle-char-fold') {
+        event.preventDefault();
+        if (collapsedCharacterMeta.has(avatar)) {
+            collapsedCharacterMeta.delete(avatar);
+        } else {
+            collapsedCharacterMeta.add(avatar);
+        }
+        const ctx = getContext();
+        if (ctx) {
+            renderCharacterList(ctx, getState(ctx));
+        }
+        return;
+    }
     if (action === 'toggle-char-bind') {
         event.preventDefault();
         const panel = row.querySelector('.st-uas-char-bind');
@@ -2393,23 +2775,34 @@ async function onCharacterListClick(event) {
         if (isOpen) {
             expandedCharacterAvatar = null;
             pendingCharacterBindFocus = '';
+            bindingEditState = null;
         } else {
             expandedCharacterAvatar = avatar;
             pendingCharacterBindFocus = actionButton.dataset.focus || 'world';
+            const ctx = getContext();
+            const presetSelect = document.getElementById('settings_preset_openai');
+            bindingEditState = {
+                avatar,
+                binding: cloneCharacterBinding(ctx ? getCharacterBinding(ctx, avatar) : {}),
+                presetOptionValue: presetSelect instanceof HTMLSelectElement ? presetSelect.value : undefined,
+                dirty: false,
+            };
         }
         const ctx = getContext();
         if (ctx) {
             renderCharacterList(ctx, getState(ctx));
         }
+        return;
+    }
+    if (action === 'cancel-char-bind') {
+        event.preventDefault();
+        await cancelCharacterBindingEdit(avatar);
     }
 }
 
-function onCharacterListChange(event) {
-    const select = event.target;
-    if (!(select instanceof HTMLSelectElement)) {
-        return;
-    }
-    const row = select.closest('.st-uas-char-item');
+async function onCharacterListChange(event) {
+    const target = event.target;
+    const row = target instanceof Element ? target.closest('.st-uas-char-item') : null;
     const avatar = row?.dataset.avatar;
     if (!avatar) {
         return;
@@ -2422,34 +2815,46 @@ function onCharacterListChange(event) {
     const name = character?.name || avatar;
     const isCurrent = getCurrentCharacterAvatar(ctx) === avatar;
 
-    if (select.dataset.role === 'char-world-select') {
-        updateCharacterBinding(ctx, avatar, { worldBook: select.value });
+    if (target instanceof HTMLInputElement && target.dataset.role === 'char-world-checkbox') {
+        if (bindingEditState?.avatar === avatar) {
+            bindingEditState.dirty = true;
+        }
+        const selectedWorlds = Array.from(row.querySelectorAll('input[data-role="char-world-checkbox"]:checked'))
+            .map(input => input.value);
+        updateCharacterBinding(ctx, avatar, { worldBooks: selectedWorlds });
         if (character && isCurrent) {
-            const result = applyCharacterWorldBook(ctx, character);
-            toast('success', result.bound
-                ? `「${name}」已绑定模板世界书：${result.effectiveWorld}`
-                : `「${name}」已恢复角色卡默认世界书${result.cardWorld ? `：${result.cardWorld}` : ''}`);
+            const result = await applyCharacterWorldBook(ctx, character);
+            toast('success', result.effectiveWorlds.length
+                ? `「${name}」已切换模板世界书：${result.effectiveWorlds.join(' | ')}`
+                : `「${name}」已清空模板世界书`);
         } else {
-            toast('success', select.value
-                ? `已为「${name}」绑定模板世界书：${select.value}`
-                : `已恢复「${name}」跟随角色卡默认世界书`);
+            toast('success', selectedWorlds.length
+                ? `已为「${name}」绑定 ${selectedWorlds.length} 本模板世界书`
+                : `已恢复「${name}」默认世界书`);
         }
         renderCharacterList(ctx, getState(ctx));
         return;
     }
 
-    if (select.dataset.role === 'char-preset-select') {
-        updateCharacterBinding(ctx, avatar, { preset: select.value });
-        if (character && isCurrent && select.value) {
-            const result = applyCharacterPreset(ctx, character);
-            if (result.missing) {
-                toast('warning', `预设「${select.value}」不存在，未切换预设`);
+    if (target instanceof HTMLSelectElement && target.dataset.role === 'char-preset-select') {
+        if (bindingEditState?.avatar === avatar) {
+            bindingEditState.dirty = true;
+        }
+        updateCharacterBinding(ctx, avatar, { preset: target.value });
+        if (character && isCurrent) {
+            if (target.value) {
+                const result = applyCharacterPreset(ctx, character);
+                if (result.missing) {
+                    toast('warning', `预设「${target.value}」不存在，未切换预设`);
+                } else {
+                    toast('success', `已为「${name}」切换预设：${result.presetName}`);
+                }
             } else {
-                toast('success', `已为「${name}」切换预设：${result.presetName}`);
+                toast('success', `已取消「${name}」的预设绑定`);
             }
         } else {
-            toast('success', select.value
-                ? `已为「${name}」绑定预设：${select.value}`
+            toast('success', target.value
+                ? `已为「${name}」绑定预设：${target.value}`
                 : `已取消「${name}」的预设绑定`);
         }
         refreshUI();
