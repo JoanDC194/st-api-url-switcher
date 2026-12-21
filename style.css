@@ -921,6 +921,10 @@
     padding: 0 10px 10px 60px;
 }
 
+.st-uas-char-actions[hidden] {
+    display: none !important;
+}
+
 .st-uas-btn-small {
     min-height: 30px;
     padding: 4px 9px;
@@ -1012,6 +1016,431 @@
 
 .st-uas-btn-cancel:hover {
     background: rgba(255, 138, 128, 0.16);
+}
+
+/* 角色多选删除 */
+.st-uas-char-toolbar .st-uas-btn-delete-toggle {
+    flex: 0 0 auto;
+    min-width: 38px;
+    padding: 6px 10px;
+}
+
+.st-uas-char-toolbar .st-uas-btn-delete-toggle.is-danger {
+    color: #ff6b6b;
+    border-color: rgba(255, 107, 107, 0.65);
+    background: rgba(255, 107, 107, 0.12);
+    font-weight: 600;
+}
+
+.st-uas-char-toolbar .st-uas-btn-delete-toggle.is-danger:hover {
+    background: rgba(255, 107, 107, 0.22);
+}
+
+.st-uas-char-toolbar .st-uas-btn-delete-toggle i[hidden],
+.st-uas-delete-mode-label[hidden],
+.st-uas-btn-delete-cancel[hidden] {
+    display: none !important;
+}
+
+.st-uas-char-toolbar .st-uas-btn-delete-cancel {
+    flex: 0 0 auto;
+    min-height: 30px;
+    padding: 4px 6px;
+    border-color: transparent;
+    background: transparent;
+    opacity: 0.78;
+}
+
+.st-uas-char-toolbar .st-uas-btn-delete-cancel:hover {
+    background: rgba(128, 128, 128, 0.18);
+    opacity: 1;
+}
+
+.st-uas-char-item.is-delete-mode {
+    border-color: rgba(255, 107, 107, 0.24);
+}
+
+.st-uas-char-item.is-delete-mode:hover {
+    border-color: rgba(255, 107, 107, 0.58);
+}
+
+.st-uas-char-item.is-selected,
+.st-uas-char-item.is-selected:hover {
+    border-color: rgba(255, 107, 107, 0.72);
+    background: rgba(255, 107, 107, 0.1);
+}
+
+.st-uas-char-select {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    padding: 0 0 0 10px;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+}
+
+.st-uas-char-select-input {
+    width: 18px;
+    height: 18px;
+    margin: 0;
+    accent-color: #e05555;
+    cursor: pointer;
+}
+
+.st-uas-char-select-input:disabled {
+    cursor: default;
+}
+
+.st-uas-char-item.is-delete-mode .st-uas-char-avatar {
+    margin-left: 0;
+}
+
+.st-uas-char-item.is-delete-mode .st-uas-char-info {
+    cursor: pointer;
+}
+
+.st-uas-delete-confirm {
+    position: absolute;
+    inset: 0;
+    z-index: 10;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    background: rgba(0, 0, 0, 0.62);
+}
+
+.st-uas-delete-confirm[hidden] {
+    display: none !important;
+}
+
+.st-uas-delete-dialog {
+    width: min(400px, 100%);
+    max-height: calc(100% - 24px);
+    overflow-y: auto;
+    padding: 16px;
+    border-radius: 12px;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.2));
+    background: var(--st-uas-panel-bg, var(--SmartThemeBlurTintColor, #1b1b1b));
+    box-shadow: 0 14px 44px rgba(0, 0, 0, 0.55);
+    color: var(--SmartThemeBodyColor, #dcdcd2);
+    font-family: inherit;
+    font-size: 13px;
+    line-height: 1.5;
+    text-align: left;
+}
+
+.st-uas-delete-dialog-title {
+    font-size: 16px;
+    font-weight: 700;
+}
+
+.st-uas-delete-dialog-body {
+    margin-top: 10px;
+}
+
+.st-uas-delete-confirm-intro {
+    opacity: 0.86;
+}
+
+.st-uas-delete-confirm-list {
+    margin: 6px 0 8px;
+    padding-left: 18px;
+    max-height: 140px;
+    overflow-y: auto;
+    overflow-wrap: anywhere;
+}
+
+.st-uas-delete-confirm-list li {
+    margin: 2px 0;
+    font-weight: 600;
+}
+
+.st-uas-delete-confirm-worlds {
+    margin-top: 6px;
+    color: #ff8a80;
+    overflow-wrap: anywhere;
+}
+
+.st-uas-delete-confirm-shared {
+    margin-top: 4px;
+    font-size: 12px;
+    opacity: 0.68;
+    overflow-wrap: anywhere;
+}
+
+.st-uas-delete-dialog-warning {
+    margin-top: 10px;
+    padding: 8px 10px;
+    border: 1px solid rgba(255, 107, 107, 0.35);
+    border-radius: 8px;
+    background: rgba(255, 107, 107, 0.1);
+    color: #ff9e96;
+    font-size: 12px;
+    line-height: 1.45;
+}
+
+.st-uas-delete-dialog-actions {
+    display: flex;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 14px;
+}
+
+.st-uas-btn-danger-solid {
+    color: #fff;
+    border-color: #d94a4a;
+    background: #c93f3f;
+}
+
+.st-uas-btn-danger-solid:hover {
+    background: #d94a4a;
+}
+
+/* 聊天导出 */
+.st-uas-export-note {
+    margin: 8px 0 10px;
+}
+
+.st-uas-export-char-list,
+.st-uas-export-chat-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 10px;
+    min-width: 0;
+}
+
+.st-uas-export-char-list[hidden],
+.st-uas-export-chat-list[hidden],
+.st-uas-export-chat-area[hidden],
+.st-uas-export-chat-empty[hidden],
+.st-uas-export-empty[hidden] {
+    display: none !important;
+}
+
+.st-uas-export-char-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    min-width: 0;
+    padding: 10px;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.12));
+    border-radius: 12px;
+    background: rgba(128, 128, 128, 0.08);
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+    transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.st-uas-export-char-row:hover {
+    border-color: rgba(128, 128, 128, 0.42);
+    background: rgba(128, 128, 128, 0.14);
+}
+
+.st-uas-export-char-row.is-selected {
+    border-color: var(--SmartThemeQuoteColor, #e18a24);
+    background: rgba(225, 138, 36, 0.1);
+    background: color-mix(in srgb, var(--SmartThemeQuoteColor, #e18a24) 11%, transparent);
+}
+
+.st-uas-export-char-row:focus-visible {
+    outline: 2px solid var(--SmartThemeQuoteColor, #e18a24);
+    outline-offset: 1px;
+}
+
+.st-uas-export-char-avatar {
+    width: 42px;
+    height: 42px;
+    border-radius: 12px;
+    flex: 0 0 auto;
+}
+
+.st-uas-export-char-info {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+}
+
+.st-uas-export-char-name-line {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+    min-width: 0;
+}
+
+.st-uas-export-char-name {
+    font-size: 14px;
+    font-weight: 700;
+    overflow-wrap: anywhere;
+}
+
+.st-uas-export-char-hint {
+    font-size: 11px;
+    opacity: 0.62;
+}
+
+.st-uas-export-chat-area {
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.12));
+    min-width: 0;
+}
+
+.st-uas-export-selected-char {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-width: 0;
+    padding: 8px 10px;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.14));
+    border-radius: 10px;
+    background: rgba(128, 128, 128, 0.1);
+    font-size: 13px;
+}
+
+.st-uas-export-selected-label {
+    font-size: 11px;
+    opacity: 0.6;
+}
+
+.st-uas-export-selected-name {
+    font-weight: 700;
+    overflow-wrap: anywhere;
+}
+
+.st-uas-export-chat-toolbar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 10px;
+}
+
+.st-uas-export-select-all {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+    font-size: 12px;
+    cursor: pointer;
+    user-select: none;
+    -webkit-user-select: none;
+}
+
+.st-uas-export-select-all input {
+    width: 16px;
+    height: 16px;
+    margin: 0;
+    accent-color: var(--SmartThemeQuoteColor, #e18a24);
+    cursor: pointer;
+}
+
+.st-uas-export-chat-status {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: 12px;
+    opacity: 0.7;
+}
+
+.st-uas-export-chat-toolbar .st-uas-btn {
+    flex: 0 0 auto;
+}
+
+.st-uas-export-chat-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    min-width: 0;
+    padding: 10px;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.12));
+    border-radius: 11px;
+    background: rgba(128, 128, 128, 0.08);
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+    transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.st-uas-export-chat-item:hover {
+    border-color: rgba(128, 128, 128, 0.42);
+    background: rgba(128, 128, 128, 0.14);
+}
+
+.st-uas-export-chat-item.is-selected {
+    border-color: var(--SmartThemeQuoteColor, #e18a24);
+    background: rgba(225, 138, 36, 0.1);
+    background: color-mix(in srgb, var(--SmartThemeQuoteColor, #e18a24) 11%, transparent);
+}
+
+.st-uas-export-chat-item input[type="checkbox"] {
+    flex: 0 0 auto;
+    width: 17px;
+    height: 17px;
+    margin: 2px 0 0;
+    accent-color: var(--SmartThemeQuoteColor, #e18a24);
+    cursor: pointer;
+}
+
+.st-uas-export-chat-item input[type="checkbox"]:disabled {
+    cursor: default;
+}
+
+.st-uas-export-chat-body {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.st-uas-export-chat-title-line {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-width: 0;
+}
+
+.st-uas-export-chat-title {
+    min-width: 0;
+    font-size: 13px;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}
+
+.st-uas-export-chat-count,
+.st-uas-export-chat-time {
+    font-size: 11px;
+    opacity: 0.62;
+    white-space: nowrap;
+}
+
+.st-uas-export-chat-time {
+    margin-left: auto;
+}
+
+.st-uas-export-chat-preview {
+    display: -webkit-box;
+    margin-top: 3px;
+    overflow: hidden;
+    font-size: 12px;
+    line-height: 1.4;
+    opacity: 0.68;
+    overflow-wrap: anywhere;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+}
+
+.st-uas-export-empty,
+.st-uas-export-chat-empty {
+    margin-top: 10px;
 }
 
 .st-uas-reserve {
@@ -1201,6 +1630,49 @@
     .st-uas-char-toolbar .st-uas-btn {
         flex: 1 1 auto;
         min-height: 44px;
+    }
+
+    .st-uas-char-toolbar .st-uas-btn-delete-toggle {
+        flex: 0 0 auto;
+        min-width: 44px;
+        width: auto;
+        padding: 8px 10px;
+    }
+
+    .st-uas-char-toolbar .st-uas-btn-delete-toggle.is-danger {
+        padding: 8px 14px;
+    }
+
+    .st-uas-char-toolbar .st-uas-btn-delete-cancel {
+        flex: 0 0 auto;
+        min-height: 38px;
+        padding: 6px 8px;
+    }
+
+    .st-uas-char-select {
+        padding-left: 12px;
+    }
+
+    .st-uas-char-select-input {
+        width: 20px;
+        height: 20px;
+    }
+
+    .st-uas-delete-dialog {
+        padding: 18px 16px calc(16px + env(safe-area-inset-bottom, 0px));
+    }
+
+    .st-uas-delete-dialog-actions .st-uas-btn {
+        flex: 1 1 120px;
+    }
+
+    .st-uas-export-char-row,
+    .st-uas-export-chat-item {
+        padding: 11px 10px;
+    }
+
+    .st-uas-export-chat-toolbar .st-uas-btn {
+        min-height: 38px;
     }
 
     .st-uas-char-status {

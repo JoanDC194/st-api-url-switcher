@@ -54,6 +54,20 @@ const originalCharacterExtras = new Map();
 const collapsedCharacterMeta = new Set();
 let worldInfoModulePromise = null;
 let worldInfoRuntimeRoot = null;
+let deleteMode = false;
+let deleteInProgress = false;
+let deleteConfirmOpen = false;
+const selectedDeleteAvatars = new Set();
+let stScriptModulePromise = null;
+let exportCharactersLoaded = false;
+let exportReadInProgress = false;
+let exportSelectedAvatar = '';
+let exportChats = [];
+let exportChatsLoading = false;
+let exportChatsError = '';
+let exportChatsRequestSeq = 0;
+const exportSelectedChatIds = new Set();
+let exportInProgress = false;
 
 /* ---------------------------- 基础工具 ---------------------------- */
 
@@ -1008,6 +1022,12 @@ function setActiveTab(tab) {
             renderCharacterList(ctx, getState(ctx));
         }
     }
+    if (activeTab === 'reserve') {
+        const ctx = getContext();
+        if (ctx) {
+            renderExportPanel(ctx, getState(ctx));
+        }
+    }
 }
 
 function syncTabUI() {
@@ -1069,11 +1089,35 @@ function getCharacterRegexScripts(character) {
     return Array.isArray(scripts) ? scripts.filter(script => script && typeof script === 'object') : [];
 }
 
-function getCharacterTags(character) {
+function getCharacterTags(character, ctx = getContext()) {
     const raw = Array.isArray(character?.data?.tags)
         ? character.data.tags
         : (Array.isArray(character?.tags) ? character.tags : []);
-    return [...new Set(raw.map(tag => String(tag ?? '').trim()).filter(Boolean))];
+    const names = raw.map(tag => String(tag ?? '').trim()).filter(Boolean);
+    const avatar = character?.avatar || '';
+    const tagMap = ctx?.tagMap || ctx?.tag_map;
+    const allTags = Array.isArray(ctx?.tags) ? ctx.tags : [];
+    const assignedIds = avatar && tagMap && Array.isArray(tagMap[avatar]) ? tagMap[avatar] : [];
+    if (assignedIds.length && allTags.length) {
+        const tagsById = new Map();
+        for (const tag of allTags) {
+            if (!tag || typeof tag !== 'object' || tag.id === undefined || tag.id === null) {
+                continue;
+            }
+            if (tag.is_hidden_on_character_card) {
+                continue;
+            }
+            tagsById.set(String(tag.id), tag);
+        }
+        for (const id of assignedIds) {
+            const tag = tagsById.get(String(id));
+            const tagName = String(tag?.name ?? '').trim();
+            if (tagName) {
+                names.push(tagName);
+            }
+        }
+    }
+    return [...new Set(names)];
 }
 
 function getCharacterCardWorld(character, avatar) {
@@ -1394,6 +1438,762 @@ function restorePresetOptionValue(value) {
     return true;
 }
 
+/* ---------------------------- 角色删除 ---------------------------- */
+
+function collectCharacterWorldRefs(character, state) {
+    const avatar = character?.avatar || '';
+    const refs = new Set();
+    const add = value => {
+        const name = typeof value === 'string' ? value.trim() : '';
+        if (name) {
+            refs.add(name);
+        }
+    };
+    add(getCharacterCardWorld(character, avatar));
+    for (const world of getOriginalCharacterExtras(avatar)) {
+        add(world);
+    }
+    for (const world of findLiveCharLoreExtraBooks(avatar)) {
+        add(world);
+    }
+    add(character?.data?.extensions?.world);
+    const binding = avatar ? state?.characterBindings?.[avatar] : null;
+    if (Array.isArray(binding?.worldBooks)) {
+        binding.worldBooks.forEach(add);
+    }
+    return refs;
+}
+
+function getGloballyProtectedWorlds(ctx) {
+    const protectedWorlds = new Set();
+    const add = value => {
+        const name = typeof value === 'string' ? value.trim() : '';
+        if (name) {
+            protectedWorlds.add(name);
+        }
+    };
+    const root = worldInfoRuntimeRoot;
+    if (root && typeof root === 'object') {
+        if (Array.isArray(root.globalSelect)) {
+            root.globalSelect.forEach(add);
+        }
+        if (Array.isArray(root.selectedWorldInfo)) {
+            root.selectedWorldInfo.forEach(add);
+        }
+    }
+    document.querySelectorAll('#world_info option:checked').forEach(option => add(option.textContent));
+    const powerUser = ctx?.powerUserSettings || {};
+    add(powerUser.persona_description_lorebook);
+    const personas = powerUser.personas;
+    if (personas && typeof personas === 'object') {
+        Object.values(personas).forEach(persona => add(persona?.lorebook));
+    }
+    return protectedWorlds;
+}
+
+function buildCharacterDeletionPlan(ctx, avatars) {
+    const state = getState(ctx);
+    const characters = getCharacterList(ctx);
+    const selectedSet = new Set(avatars);
+    const targets = [];
+    const worldRefsByAvatar = new Map();
+    const candidateWorlds = new Set();
+    for (const avatar of avatars) {
+        const character = characters.find(item => item?.avatar === avatar);
+        if (!character) {
+            continue;
+        }
+        targets.push(character);
+        const refs = collectCharacterWorldRefs(character, state);
+        worldRefsByAvatar.set(avatar, refs);
+        refs.forEach(world => candidateWorlds.add(world));
+    }
+    const protectedWorlds = getGloballyProtectedWorlds(ctx);
+    for (const character of characters) {
+        const avatar = character?.avatar;
+        if (!avatar || selectedSet.has(avatar)) {
+            continue;
+        }
+        collectCharacterWorldRefs(character, state).forEach(world => protectedWorlds.add(world));
+    }
+    const existingWorlds = new Set(getWorldBookNames());
+    const worldsToDelete = [];
+    const sharedWorlds = [];
+    for (const world of candidateWorlds) {
+        if (existingWorlds.size && !existingWorlds.has(world)) {
+            continue;
+        }
+        if (protectedWorlds.has(world)) {
+            sharedWorlds.push(world);
+        } else {
+            worldsToDelete.push(world);
+        }
+    }
+    return { targets, worldRefsByAvatar, worldsToDelete, sharedWorlds };
+}
+
+function loadStScriptModule() {
+    if (!stScriptModulePromise) {
+        const candidates = [];
+        try {
+            candidates.push(new URL('../../../../script.js', import.meta.url).href);
+        } catch {
+            // 忽略
+        }
+        try {
+            candidates.push(new URL('/script.js', location.origin).href);
+        } catch {
+            // 忽略
+        }
+        try {
+            candidates.push(new URL('../../../script.js', import.meta.url).href);
+        } catch {
+            // 忽略
+        }
+        stScriptModulePromise = (async () => {
+            for (const url of candidates) {
+                try {
+                    const mod = await import(url);
+                    if (mod && (typeof mod.closeCurrentChat === 'function' || typeof mod.getCharacters === 'function')) {
+                        return mod;
+                    }
+                } catch {
+                    // 尝试下一个候选地址
+                }
+            }
+            return null;
+        })();
+    }
+    return stScriptModulePromise;
+}
+
+async function fetchCharacterChatFileNames(ctx, avatar) {
+    try {
+        const response = await fetch('/api/characters/chats', {
+            method: 'POST',
+            headers: ctx?.getRequestHeaders?.() || { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ avatar_url: avatar, simple: true }),
+            cache: 'no-cache',
+        });
+        if (!response?.ok) {
+            return [];
+        }
+        const data = await response.json();
+        if (!data || data.error === true) {
+            return [];
+        }
+        const list = Array.isArray(data) ? data : Object.values(data);
+        return list
+            .map(item => String(item?.file_name || item?.file_id || '').trim())
+            .filter(Boolean);
+    } catch {
+        return [];
+    }
+}
+
+async function deleteCharacterOnServer(ctx, avatar) {
+    try {
+        const response = await fetch('/api/characters/delete', {
+            method: 'POST',
+            headers: ctx?.getRequestHeaders?.() || { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ avatar_url: avatar, delete_chats: true }),
+            cache: 'no-cache',
+        });
+        return { ok: !!response?.ok, status: response?.status };
+    } catch (error) {
+        console.warn(`[${MODULE_NAME}] 删除角色卡失败：${avatar}`, error);
+        return { ok: false, status: 0 };
+    }
+}
+
+function removeWorldFromRuntime(root, worldName) {
+    if (!root || typeof root !== 'object' || !worldName) {
+        return false;
+    }
+    let changed = false;
+    if (Array.isArray(root.globalSelect)) {
+        const index = root.globalSelect.indexOf(worldName);
+        if (index !== -1) {
+            root.globalSelect.splice(index, 1);
+            changed = true;
+        }
+    }
+    if (Array.isArray(root.charLore)) {
+        for (let index = root.charLore.length - 1; index >= 0; index--) {
+            const entry = root.charLore[index];
+            if (!entry || !Array.isArray(entry.extraBooks) || !entry.extraBooks.includes(worldName)) {
+                continue;
+            }
+            const next = entry.extraBooks.filter(book => book !== worldName);
+            changed = true;
+            if (next.length) {
+                entry.extraBooks = next;
+            } else {
+                root.charLore.splice(index, 1);
+            }
+        }
+    }
+    return changed;
+}
+
+function removeCharacterCharLore(avatar) {
+    const fileName = stripAvatarExtension(avatar);
+    const root = worldInfoRuntimeRoot;
+    if (!fileName || !root || !Array.isArray(root.charLore)) {
+        return false;
+    }
+    const before = root.charLore.length;
+    root.charLore = root.charLore.filter(entry => !entry || entry.name !== fileName);
+    return root.charLore.length !== before;
+}
+
+function removeWorldOptionFromDom(worldName) {
+    document.querySelectorAll('#world_info option').forEach(option => {
+        if (String(option.textContent || '').trim() === worldName) {
+            option.remove();
+        }
+    });
+}
+
+async function deleteWorldBookByName(ctx, worldName) {
+    let deleted = false;
+    let usedModule = false;
+    const mod = await loadWorldInfoModule();
+    if (mod && typeof mod.deleteWorldInfo === 'function') {
+        try {
+            const result = await mod.deleteWorldInfo(worldName);
+            deleted = !!result;
+            usedModule = deleted;
+        } catch (error) {
+            console.warn(`[${MODULE_NAME}] 删除世界书失败：${worldName}`, error);
+        }
+    }
+    if (!deleted) {
+        try {
+            const response = await fetch('/api/worldinfo/delete', {
+                method: 'POST',
+                headers: ctx?.getRequestHeaders?.() || { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ name: worldName }),
+                cache: 'no-cache',
+            });
+            deleted = !!response?.ok;
+        } catch (error) {
+            console.warn(`[${MODULE_NAME}] 删除世界书失败：${worldName}`, error);
+            deleted = false;
+        }
+    }
+    if (!deleted) {
+        return false;
+    }
+    const changed = removeWorldFromRuntime(worldInfoRuntimeRoot, worldName);
+    if (!usedModule && typeof ctx?.updateWorldInfoList === 'function') {
+        try {
+            await ctx.updateWorldInfoList();
+        } catch (error) {
+            console.warn(`[${MODULE_NAME}] 刷新世界书列表失败`, error);
+        }
+    }
+    removeWorldOptionFromDom(worldName);
+    if (changed) {
+        try {
+            ctx.saveSettingsDebounced?.();
+        } catch {
+            // 忽略
+        }
+    }
+    return true;
+}
+
+function removeCharacterAllowedRegex(ctx, avatars) {
+    const ext = ctx?.extensionSettings;
+    if (!ext || !Array.isArray(ext.character_allowed_regex) || !avatars.size) {
+        return false;
+    }
+    const next = ext.character_allowed_regex.filter(avatar => !avatars.has(avatar));
+    if (next.length === ext.character_allowed_regex.length) {
+        return false;
+    }
+    ext.character_allowed_regex = next;
+    return true;
+}
+
+function cleanupCharacterCaches(ctx, avatar) {
+    const keys = [`AlertWI_${avatar}`, `AlertRegex_${avatar}`, `mediaWarningShown:${avatar}`];
+    for (const key of keys) {
+        try {
+            ctx?.accountStorage?.removeItem?.(key);
+        } catch {
+            // 忽略
+        }
+        try {
+            localStorage.removeItem(key);
+        } catch {
+            // 忽略
+        }
+    }
+    try {
+        if (ctx?.tagMap && typeof ctx.tagMap === 'object') {
+            delete ctx.tagMap[avatar];
+        }
+    } catch {
+        // 忽略
+    }
+    try {
+        const attachments = ctx?.extensionSettings?.character_attachments;
+        if (attachments && typeof attachments === 'object') {
+            delete attachments[avatar];
+        }
+    } catch {
+        // 忽略
+    }
+}
+
+function cleanupPluginStateForDeletedCharacters(ctx, avatars) {
+    const state = getState(ctx);
+    let changed = false;
+    const deletedList = Array.from(avatars || []);
+    for (const avatar of deletedList) {
+        if (state.characterBindings && Object.prototype.hasOwnProperty.call(state.characterBindings, avatar)) {
+            delete state.characterBindings[avatar];
+            changed = true;
+        }
+        originalCharacterWorlds.delete(avatar);
+        originalCharacterExtras.delete(avatar);
+        collapsedCharacterMeta.delete(avatar);
+        selectedDeleteAvatars.delete(avatar);
+        if (expandedCharacterAvatar === avatar) {
+            expandedCharacterAvatar = null;
+        }
+        if (bindingEditState && bindingEditState.avatar === avatar) {
+            bindingEditState = null;
+        }
+    }
+    if (exportSelectedAvatar && deletedList.includes(exportSelectedAvatar)) {
+        resetExportCharacterState();
+    }
+    if (changed) {
+        saveState(ctx);
+    }
+    return changed;
+}
+
+function cleanupWorldReferencesFromBindings(ctx, deletedWorlds) {
+    if (!deletedWorlds || !deletedWorlds.size) {
+        return false;
+    }
+    const state = getState(ctx);
+    let changed = false;
+    for (const [avatar, binding] of Object.entries(state.characterBindings || {})) {
+        if (!Array.isArray(binding?.worldBooks)) {
+            continue;
+        }
+        const next = binding.worldBooks.filter(world => !deletedWorlds.has(world));
+        if (next.length === binding.worldBooks.length) {
+            continue;
+        }
+        changed = true;
+        if (next.length) {
+            binding.worldBooks = next;
+        } else {
+            delete binding.worldBooks;
+            if (!Object.keys(binding).length) {
+                delete state.characterBindings[avatar];
+            }
+        }
+    }
+    if (changed) {
+        saveState(ctx);
+    }
+    return changed;
+}
+
+function removeDeletedCharactersLocally(ctx, deletedSet) {
+    const list = getCharacterList(ctx);
+    for (let index = list.length - 1; index >= 0; index--) {
+        if (deletedSet.has(list[index]?.avatar)) {
+            list.splice(index, 1);
+        }
+    }
+}
+
+async function refreshCharactersAfterDeletion(ctx, deletedSet, wasCurrentDeleted, currentAlreadyClosed) {
+    if (wasCurrentDeleted) {
+        let currentClosed = !!currentAlreadyClosed;
+        if (!currentClosed) {
+            const mod = await loadStScriptModule();
+            if (mod && typeof mod.closeCurrentChat === 'function') {
+                try {
+                    const result = await mod.closeCurrentChat();
+                    if (result !== false) {
+                        currentClosed = true;
+                    }
+                } catch (error) {
+                    console.warn(`[${MODULE_NAME}] 关闭当前聊天失败`, error);
+                }
+            }
+        }
+        if (currentClosed && typeof ctx.getCharacters === 'function') {
+            try {
+                await ctx.getCharacters();
+                return;
+            } catch (error) {
+                console.warn(`[${MODULE_NAME}] 刷新角色卡列表失败`, error);
+            }
+        }
+        removeDeletedCharactersLocally(ctx, deletedSet);
+        if (typeof ctx.selectCharacterById === 'function') {
+            const remaining = getCharacterList(ctx);
+            if (remaining.length) {
+                try {
+                    await ctx.selectCharacterById(0, { switchMenu: false });
+                } catch (error) {
+                    console.warn(`[${MODULE_NAME}] 切换剩余角色失败`, error);
+                }
+            }
+        }
+        return;
+    }
+    if (typeof ctx.getCharacters === 'function') {
+        try {
+            await ctx.getCharacters();
+            return;
+        } catch (error) {
+            console.warn(`[${MODULE_NAME}] 刷新角色卡列表失败`, error);
+        }
+    }
+    removeDeletedCharactersLocally(ctx, deletedSet);
+}
+
+async function emitCharacterDeletionEvents(ctx, character, avatar, chatFileNames, index) {
+    const eventSource = ctx?.eventSource;
+    const eventTypes = ctx?.eventTypes || {};
+    if (!eventSource || typeof eventSource.emit !== 'function') {
+        return;
+    }
+    const chatDeletedType = eventTypes.CHAT_DELETED || 'chat_deleted';
+    for (const fileName of chatFileNames) {
+        const name = String(fileName).replace(/\.jsonl$/i, '');
+        if (!name) {
+            continue;
+        }
+        try {
+            await eventSource.emit(chatDeletedType, name);
+        } catch (error) {
+            console.warn(`[${MODULE_NAME}] 发送聊天删除事件失败`, error);
+        }
+    }
+    const characterDeletedType = eventTypes.CHARACTER_DELETED || 'characterDeleted';
+    try {
+        await eventSource.emit(characterDeletedType, { id: index, character });
+    } catch (error) {
+        console.warn(`[${MODULE_NAME}] 发送角色删除事件失败`, error);
+    }
+}
+
+function updateDeleteSelectionUI() {
+    if (deleteMode) {
+        const statusEl = document.getElementById('st-uas-char-status');
+        if (statusEl) {
+            statusEl.textContent = `多选删除：已选 ${selectedDeleteAvatars.size} 个角色`;
+        }
+    }
+    document.querySelectorAll('#st-uas-char-list .st-uas-char-item').forEach(row => {
+        const avatar = row.dataset.avatar;
+        const checked = !!avatar && selectedDeleteAvatars.has(avatar);
+        row.classList.toggle('is-selected', checked);
+        const checkbox = row.querySelector('input[data-role="char-delete-checkbox"]');
+        if (checkbox instanceof HTMLInputElement) {
+            checkbox.checked = checked;
+        }
+    });
+}
+
+function exitDeleteMode() {
+    deleteMode = false;
+    selectedDeleteAvatars.clear();
+    closeDeleteConfirmDialog();
+    refreshUI();
+}
+
+function updateDeleteButtonsBusy(busy) {
+    const toggle = document.getElementById('st-uas-delete-characters');
+    if (toggle) {
+        toggle.disabled = busy;
+    }
+    const cancelMode = document.getElementById('st-uas-delete-cancel-mode');
+    if (cancelMode) {
+        cancelMode.disabled = busy;
+    }
+    const ok = document.getElementById('st-uas-delete-confirm-ok');
+    if (ok) {
+        ok.disabled = busy;
+        ok.textContent = busy ? '删除中…' : '确认删除';
+    }
+    const cancelConfirm = document.getElementById('st-uas-delete-confirm-cancel');
+    if (cancelConfirm) {
+        cancelConfirm.disabled = busy;
+    }
+    document.querySelectorAll('#st-uas-char-list input[data-role="char-delete-checkbox"]').forEach(checkbox => {
+        if (checkbox instanceof HTMLInputElement) {
+            checkbox.disabled = busy;
+        }
+    });
+}
+
+function closeDeleteConfirmDialog() {
+    const modal = document.getElementById('st-uas-delete-confirm');
+    if (modal) {
+        modal.hidden = true;
+    }
+    deleteConfirmOpen = false;
+}
+
+async function openDeleteConfirmDialog() {
+    const ctx = getContext();
+    if (!ctx) {
+        return;
+    }
+    await ensureWorldInfoRuntime();
+    const avatars = Array.from(selectedDeleteAvatars).filter(avatar => !!findCharacterByAvatar(ctx, avatar));
+    if (!avatars.length) {
+        selectedDeleteAvatars.clear();
+        updateDeleteSelectionUI();
+        toast('warning', '请先勾选要删除的角色');
+        return;
+    }
+    const plan = buildCharacterDeletionPlan(ctx, avatars);
+    const body = document.getElementById('st-uas-delete-confirm-body');
+    if (body) {
+        body.textContent = '';
+        const intro = document.createElement('div');
+        intro.className = 'st-uas-delete-confirm-intro';
+        intro.textContent = `将永久删除以下 ${plan.targets.length} 个角色及其全部内容：`;
+        const list = document.createElement('ul');
+        list.className = 'st-uas-delete-confirm-list';
+        for (const character of plan.targets) {
+            const item = document.createElement('li');
+            item.textContent = character.name || character.avatar || '未命名角色';
+            list.appendChild(item);
+        }
+        body.append(intro, list);
+        if (plan.worldsToDelete.length) {
+            const worldsLine = document.createElement('div');
+            worldsLine.className = 'st-uas-delete-confirm-worlds';
+            worldsLine.textContent = `将同时删除角色专属世界书：${plan.worldsToDelete.join('、')}`;
+            body.appendChild(worldsLine);
+        }
+        if (plan.sharedWorlds.length) {
+            const sharedLine = document.createElement('div');
+            sharedLine.className = 'st-uas-delete-confirm-shared';
+            sharedLine.textContent = `以下世界书仍被其他角色或全局使用，将保留：${plan.sharedWorlds.join('、')}`;
+            body.appendChild(sharedLine);
+        }
+    }
+    const modal = document.getElementById('st-uas-delete-confirm');
+    if (!modal) {
+        return;
+    }
+    modal.hidden = false;
+    deleteConfirmOpen = true;
+    updateDeleteButtonsBusy(false);
+    const cancelButton = document.getElementById('st-uas-delete-confirm-cancel');
+    requestAnimationFrame(() => {
+        try {
+            cancelButton?.focus?.({ preventScroll: true });
+        } catch {
+            // 忽略
+        }
+    });
+}
+
+async function executeCharacterDeletion() {
+    if (deleteInProgress) {
+        return;
+    }
+    const ctx = getContext();
+    if (!ctx) {
+        closeDeleteConfirmDialog();
+        return;
+    }
+    const avatars = Array.from(selectedDeleteAvatars).filter(avatar => !!findCharacterByAvatar(ctx, avatar));
+    if (!avatars.length) {
+        closeDeleteConfirmDialog();
+        updateDeleteSelectionUI();
+        toast('warning', '请先勾选要删除的角色');
+        return;
+    }
+    deleteInProgress = true;
+    updateDeleteButtonsBusy(true);
+    closeDeleteConfirmDialog();
+    let currentClosedBeforeDelete = false;
+    let deletingCurrent = false;
+    let currentAvatar = '';
+    try {
+        await ensureWorldInfoRuntime();
+        const plan = buildCharacterDeletionPlan(ctx, avatars);
+        const targetsByAvatar = new Map(plan.targets.map(character => [character.avatar, character]));
+        const charactersBefore = getCharacterList(ctx).slice();
+        currentAvatar = getCurrentCharacterAvatar(ctx);
+        deletingCurrent = targetsByAvatar.has(currentAvatar);
+
+        if (deletingCurrent) {
+            const scriptModule = await loadStScriptModule();
+            if (scriptModule && typeof scriptModule.closeCurrentChat === 'function') {
+                try {
+                    const closed = await scriptModule.closeCurrentChat();
+                    if (closed === false) {
+                        toast('warning', '请先停止消息生成，再删除当前角色');
+                        deleteInProgress = false;
+                        updateDeleteButtonsBusy(false);
+                        refreshUI();
+                        return;
+                    }
+                    currentClosedBeforeDelete = true;
+                } catch (error) {
+                    console.warn(`[${MODULE_NAME}] 关闭当前聊天失败`, error);
+                }
+            }
+        }
+
+        const succeeded = [];
+        const failed = [];
+        const chatsByAvatar = new Map();
+        for (const avatar of avatars) {
+            const character = targetsByAvatar.get(avatar);
+            if (!character) {
+                continue;
+            }
+            const chatFileNames = await fetchCharacterChatFileNames(ctx, avatar);
+            const result = await deleteCharacterOnServer(ctx, avatar);
+            if (result.ok) {
+                succeeded.push(avatar);
+                chatsByAvatar.set(avatar, chatFileNames);
+            } else {
+                failed.push({ avatar, name: character.name || avatar, status: result.status });
+            }
+        }
+        const succeededSet = new Set(succeeded);
+
+        const remainingWorldRefs = getGloballyProtectedWorlds(ctx);
+        const stateAfterDelete = getState(ctx);
+        for (const character of getCharacterList(ctx)) {
+            const avatar = character?.avatar;
+            if (!avatar || succeededSet.has(avatar)) {
+                continue;
+            }
+            collectCharacterWorldRefs(character, stateAfterDelete).forEach(world => remainingWorldRefs.add(world));
+        }
+        const existingWorlds = new Set(getWorldBookNames());
+        const worldsToDelete = [];
+        for (const avatar of succeeded) {
+            const refs = plan.worldRefsByAvatar.get(avatar);
+            if (!refs) {
+                continue;
+            }
+            for (const world of refs) {
+                if (remainingWorldRefs.has(world)) {
+                    continue;
+                }
+                if (existingWorlds.size && !existingWorlds.has(world)) {
+                    continue;
+                }
+                if (!worldsToDelete.includes(world)) {
+                    worldsToDelete.push(world);
+                }
+            }
+        }
+        const deletedWorlds = new Set();
+        const failedWorlds = [];
+        for (const world of worldsToDelete) {
+            const ok = await deleteWorldBookByName(ctx, world);
+            if (ok) {
+                deletedWorlds.add(world);
+            } else {
+                failedWorlds.push(world);
+            }
+        }
+
+        if (succeeded.length) {
+            let runtimeChanged = false;
+            for (const avatar of succeeded) {
+                if (removeCharacterCharLore(avatar)) {
+                    runtimeChanged = true;
+                }
+                for (const world of deletedWorlds) {
+                    if (removeWorldFromRuntime(worldInfoRuntimeRoot, world)) {
+                        runtimeChanged = true;
+                    }
+                }
+                cleanupCharacterCaches(ctx, avatar);
+            }
+            const regexChanged = removeCharacterAllowedRegex(ctx, succeededSet);
+            cleanupWorldReferencesFromBindings(ctx, deletedWorlds);
+            if (runtimeChanged || regexChanged) {
+                try {
+                    ctx.saveSettingsDebounced?.();
+                } catch {
+                    // 忽略
+                }
+            }
+            for (const avatar of succeeded) {
+                const index = charactersBefore.findIndex(character => character?.avatar === avatar);
+                await emitCharacterDeletionEvents(
+                    ctx,
+                    targetsByAvatar.get(avatar),
+                    avatar,
+                    chatsByAvatar.get(avatar) || [],
+                    index,
+                );
+            }
+            await refreshCharactersAfterDeletion(ctx, succeededSet, deletingCurrent, currentClosedBeforeDelete);
+        } else if (currentClosedBeforeDelete) {
+            const originalIndex = charactersBefore.findIndex(character => character?.avatar === currentAvatar);
+            if (originalIndex >= 0 && typeof ctx.selectCharacterById === 'function') {
+                try {
+                    await ctx.selectCharacterById(originalIndex, { switchMenu: false });
+                } catch {
+                    // 忽略
+                }
+            }
+        }
+
+        cleanupPluginStateForDeletedCharacters(ctx, succeeded);
+        for (const avatar of succeeded) {
+            selectedDeleteAvatars.delete(avatar);
+        }
+        const failedSet = new Set(failed.map(item => item.avatar));
+        selectedDeleteAvatars.clear();
+        failedSet.forEach(avatar => selectedDeleteAvatars.add(avatar));
+        deleteMode = failed.length > 0;
+
+        if (succeeded.length) {
+            const names = succeeded.map(avatar => targetsByAvatar.get(avatar)?.name || avatar);
+            const parts = [`已删除 ${succeeded.length} 个角色：${names.join('、')}`];
+            if (deletedWorlds.size) {
+                parts.push(`已清理世界书：${Array.from(deletedWorlds).join('、')}`);
+            }
+            if (failedWorlds.length) {
+                parts.push(`世界书清理失败：${failedWorlds.join('、')}`);
+            }
+            toast(failed.length || failedWorlds.length ? 'warning' : 'success', parts.join('；'));
+        }
+        if (failed.length) {
+            toast('error', `删除失败：${failed.map(item => item.name).join('、')}`);
+        }
+        deleteInProgress = false;
+        deleteConfirmOpen = false;
+        updateDeleteButtonsBusy(false);
+        refreshUI();
+    } catch (error) {
+        console.error(`[${MODULE_NAME}] 删除角色失败`, error);
+        toast('error', `删除角色失败：${error?.message || '未知错误'}`);
+        deleteInProgress = false;
+        deleteConfirmOpen = false;
+        updateDeleteButtonsBusy(false);
+        refreshUI();
+    }
+}
+
 async function readLocalCharacters() {
     if (characterReadInProgress) {
         return;
@@ -1438,6 +2238,1134 @@ async function readLocalCharacters() {
     } finally {
         characterReadInProgress = false;
         refreshUI();
+    }
+}
+
+/* ---------------------------- 聊天导出 ---------------------------- */
+
+function parseExportTimestamp(value) {
+    if (value === null || value === undefined || value === '') {
+        return 0;
+    }
+    if (typeof value === 'number' && Number.isFinite(value)) {
+        return value > 1e12 ? value : value * 1000;
+    }
+    const text = String(value).trim();
+    if (/^\d+(?:\.\d+)?$/.test(text)) {
+        const numeric = Number(text);
+        if (Number.isFinite(numeric)) {
+            return numeric > 1e12 ? numeric : numeric * 1000;
+        }
+    }
+    const parsed = Date.parse(text);
+    return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+function formatExportDateTime(timestamp) {
+    if (!timestamp) {
+        return '';
+    }
+    const date = new Date(timestamp);
+    if (Number.isNaN(date.getTime())) {
+        return '';
+    }
+    const pad = number => String(number).padStart(2, '0');
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function normalizeExportChatMeta(item) {
+    const fileName = String(item?.file_name || '').trim();
+    const fileId = String(item?.file_id || fileName.replace(/\.jsonl$/i, '')).trim();
+    const preview = String(item?.mes ?? item?.last_message ?? '').replace(/\s+/g, ' ').trim();
+    const count = Number(item?.chat_items ?? item?.message_count ?? item?.count ?? 0) || 0;
+    const timestamp = parseExportTimestamp(item?.last_mes ?? item?.last_message_date ?? item?.mtime ?? item?.modified ?? null);
+    return {
+        fileId: fileId || fileName.replace(/\.jsonl$/i, ''),
+        fileName: fileName || `${fileId}.jsonl`,
+        preview,
+        count,
+        timestamp,
+    };
+}
+
+function normalizeExportMessages(raw) {
+    const list = Array.isArray(raw) ? raw : (Array.isArray(raw?.chat) ? raw.chat : []);
+    const messages = [];
+    for (const item of list) {
+        if (!item || typeof item !== 'object') {
+            continue;
+        }
+        const hasMes = Object.prototype.hasOwnProperty.call(item, 'mes');
+        const hasSwipes = Array.isArray(item.swipes);
+        if (!hasMes && !hasSwipes) {
+            continue;
+        }
+        let text = typeof item.mes === 'string' ? item.mes : '';
+        if (!text && hasSwipes && item.swipes.length) {
+            const index = Number.isInteger(item.swipe_id) && item.swipe_id >= 0 && item.swipe_id < item.swipes.length
+                ? item.swipe_id
+                : 0;
+            text = typeof item.swipes[index] === 'string' ? item.swipes[index] : '';
+        }
+        if (!text.trim()) {
+            continue;
+        }
+        messages.push({
+            name: String(item.name || (item.is_user ? '用户' : '角色')).trim() || (item.is_user ? '用户' : '角色'),
+            isUser: !!item.is_user,
+            isSystem: !!item.is_system,
+            text,
+            timestamp: parseExportTimestamp(item.send_date),
+        });
+    }
+    return messages;
+}
+
+function escapeExportHtml(value) {
+    return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function renderExportInlineMarkdown(text) {
+    let html = escapeExportHtml(text);
+    html = html.replace(/`([^`\n]+)`/g, '<code class="inline-code">$1</code>');
+    html = html.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+    html = html.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
+    html = html.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+    return html;
+}
+
+function renderExportPlainText(text) {
+    const normalized = String(text ?? '').replace(/\r\n?/g, '\n').trim();
+    if (!normalized) {
+        return '';
+    }
+    const blocks = [];
+    for (const paragraph of normalized.split(/\n{2,}/)) {
+        const lines = paragraph.split('\n');
+        if (lines.every(line => /^\s*>\s?/.test(line))) {
+            const quoteText = lines.map(line => line.replace(/^\s*>\s?/, '')).join('\n');
+            blocks.push(`<blockquote>${renderExportInlineMarkdown(quoteText).replace(/\n/g, '<br>')}</blockquote>`);
+        } else {
+            blocks.push(`<p>${renderExportInlineMarkdown(paragraph).replace(/\n/g, '<br>')}</p>`);
+        }
+    }
+    return blocks.join('');
+}
+
+function splitExportFencedSegments(text) {
+    const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n');
+    const segments = [];
+    let buffer = [];
+    let fenceChar = '';
+    let fenceLang = '';
+    const flushText = () => {
+        if (!buffer.length) {
+            return;
+        }
+        const content = buffer.join('\n');
+        buffer = [];
+        if (content.trim()) {
+            segments.push({ type: 'text', content });
+        }
+    };
+    for (const line of lines) {
+        if (!fenceChar) {
+            const open = line.match(/^\s*(`{3,}|~{3,})\s*([^\s`]*)\s*$/);
+            if (open) {
+                flushText();
+                fenceChar = open[1][0];
+                fenceLang = String(open[2] || '').trim().toLowerCase();
+            } else {
+                buffer.push(line);
+            }
+        } else {
+            const close = line.match(/^\s*(`{3,}|~{3,})\s*$/);
+            if (close && close[1][0] === fenceChar) {
+                segments.push({ type: 'code', lang: fenceLang, content: buffer.join('\n') });
+                buffer = [];
+                fenceChar = '';
+                fenceLang = '';
+            } else {
+                buffer.push(line);
+            }
+        }
+    }
+    if (fenceChar) {
+        segments.push({ type: 'code', lang: fenceLang, content: buffer.join('\n') });
+    } else {
+        flushText();
+    }
+    return segments;
+}
+
+const LIVE_FRONTEND_LANGS = new Set(['html', 'htm', 'svg', 'js', 'javascript', 'mjs', 'vue', 'xml']);
+const LIVE_HTML_PATTERN = /<\/?(?:style|script|div|section|article|span|svg|canvas|details|summary|table|thead|tbody|tr|td|th|iframe|video|audio|button|input|select|textarea|form|label|ul|ol|li|img|marquee|dialog|progress|meter|h[1-6]|p)\b[^>]*>/i;
+
+const EXPORT_FRAME_BASE_CSS = [
+    'html,body{margin:0;padding:0;background:transparent;}',
+    '*{box-sizing:border-box;}',
+    'body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;',
+    'font-size:15px;line-height:1.78;color:#2b2924;overflow-wrap:anywhere;word-break:break-word;white-space:pre-wrap;}',
+    'img,video,canvas{max-width:100%;height:auto;}a{color:#2f6d63;}',
+].join('');
+
+const EXPORT_DOCUMENT_CSS = `
+:root {
+    color-scheme: light;
+    --bg: #f3ede2;
+    --paper: #fffdf8;
+    --ink: #2a2722;
+    --ink-soft: #5f584d;
+    --muted: #8b8173;
+    --line: rgba(58, 48, 36, 0.14);
+    --accent: #245c56;
+    --accent-soft: rgba(36, 92, 86, 0.1);
+    --accent-2: #b25d3a;
+    --user-1: #1f4e49;
+    --user-2: #2a655d;
+    --shadow: 0 18px 50px rgba(58, 43, 27, 0.1);
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+    margin: 0;
+    color: var(--ink);
+    background:
+        radial-gradient(circle at 10% -4%, rgba(178, 93, 58, 0.14), transparent 34rem),
+        radial-gradient(circle at 92% 12%, rgba(36, 92, 86, 0.13), transparent 32rem),
+        linear-gradient(180deg, #f7f2e9 0%, var(--bg) 32rem, #efe7da 100%);
+    background-attachment: fixed;
+    font-family: "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    font-size: 15.5px;
+    line-height: 1.75;
+    -webkit-font-smoothing: antialiased;
+}
+.export-page { max-width: 960px; margin: 0 auto; padding: 0 24px; }
+.export-header { padding: 48px 0 24px; }
+.hero-card {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 22px;
+    padding: 28px;
+    border: 1px solid var(--line);
+    border-radius: 28px;
+    background: linear-gradient(135deg, rgba(255, 253, 248, 0.95), rgba(255, 249, 238, 0.8));
+    box-shadow: var(--shadow);
+}
+.hero-avatar {
+    flex: 0 0 auto;
+    display: grid;
+    place-items: center;
+    width: 88px;
+    height: 88px;
+    border-radius: 24px;
+    color: #fbf6ec;
+    background: linear-gradient(135deg, var(--accent) 0%, #3f7d74 68%, #5a9589 100%);
+    box-shadow: 0 14px 30px rgba(36, 92, 86, 0.25);
+    font-family: "Noto Serif SC", "Songti SC", "STSong", Georgia, serif;
+    font-size: 40px;
+    font-weight: 700;
+    line-height: 1;
+}
+.hero-main { flex: 1 1 240px; min-width: 0; }
+.hero-eyebrow {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.22em;
+    text-transform: uppercase;
+    color: var(--accent-2);
+}
+.hero-title {
+    margin: 6px 0 5px;
+    font-family: "Noto Serif SC", "Songti SC", "STSong", Georgia, serif;
+    font-size: clamp(28px, 5vw, 42px);
+    font-weight: 700;
+    line-height: 1.15;
+    overflow-wrap: anywhere;
+}
+.hero-subtitle { font-size: 13px; color: var(--muted); }
+.hero-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.tag-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 9px;
+    border: 1px solid rgba(178, 93, 58, 0.22);
+    border-radius: 999px;
+    background: rgba(178, 93, 58, 0.08);
+    color: #8c472b;
+    font-size: 11.5px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+}
+.hero-actions { flex: 0 0 auto; margin-left: auto; }
+.print-button {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 9px 14px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--paper);
+    color: var(--ink-soft);
+    font: inherit;
+    font-size: 12.5px;
+    cursor: pointer;
+    transition: border-color 0.18s ease, color 0.18s ease, background-color 0.18s ease;
+}
+.print-button:hover { border-color: rgba(36, 92, 86, 0.4); color: var(--accent); background: #fff; }
+.session-nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 0 0 28px;
+    padding: 10px;
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    background: rgba(255, 253, 248, 0.72);
+}
+.session-nav-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    max-width: 100%;
+    padding: 6px 11px;
+    border-radius: 999px;
+    color: var(--ink-soft);
+    font-size: 12.5px;
+    text-decoration: none;
+    transition: background-color 0.16s ease, color 0.16s ease;
+}
+.session-nav-link:hover { background: var(--accent-soft); color: var(--accent); }
+.session-nav-num { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 10.5px; font-weight: 700; color: var(--accent-2); }
+.session { margin: 0 0 46px; scroll-margin-top: 18px; }
+.session-header { display: flex; align-items: flex-start; gap: 14px; margin: 0 0 18px; padding: 0 6px; }
+.session-index {
+    flex: 0 0 auto;
+    color: rgba(36, 92, 86, 0.32);
+    font-family: Georgia, "Times New Roman", serif;
+    font-size: 36px;
+    font-weight: 700;
+    line-height: 0.95;
+}
+.session-heading { min-width: 0; }
+.session-title {
+    margin: 0;
+    font-family: "Noto Serif SC", "Songti SC", "STSong", Georgia, serif;
+    font-size: 19px;
+    font-weight: 700;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+}
+.session-meta { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 4px; color: var(--muted); font-size: 12px; }
+.session-messages { display: flex; flex-direction: column; gap: 18px; }
+.msg { display: flex; align-items: flex-start; gap: 12px; max-width: 100%; animation: msg-rise 0.36s ease both; }
+@keyframes msg-rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+.msg-avatar {
+    flex: 0 0 auto;
+    display: grid;
+    place-items: center;
+    width: 38px;
+    height: 38px;
+    border-radius: 14px;
+    font-family: "Noto Serif SC", "Songti SC", "STSong", Georgia, serif;
+    font-size: 17px;
+    font-weight: 700;
+    line-height: 1;
+}
+.msg--character .msg-avatar { color: #fffdf8; background: linear-gradient(135deg, #245c56, #3f7d74); }
+.msg--user .msg-avatar { color: #fffaf2; background: linear-gradient(135deg, #b25d3a, #d27a4a); }
+.msg-main { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 0; max-width: min(78%, 720px); }
+.msg--user { flex-direction: row-reverse; }
+.msg--user .msg-main { align-items: flex-end; }
+.msg-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; padding: 0 4px; color: var(--muted); font-size: 11.5px; }
+.msg--user .msg-meta { flex-direction: row-reverse; }
+.msg-name { color: var(--ink-soft); font-size: 13px; font-weight: 700; }
+.msg-role {
+    padding: 1px 6px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    font-size: 10px;
+    letter-spacing: 0.06em;
+    line-height: 1.5;
+}
+.msg--character .msg-role { color: var(--accent); border-color: rgba(36, 92, 86, 0.26); background: rgba(36, 92, 86, 0.08); }
+.msg--user .msg-role { color: var(--accent-2); border-color: rgba(178, 93, 58, 0.28); background: rgba(178, 93, 58, 0.08); }
+.msg-time { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 10.5px; }
+.msg-bubble {
+    max-width: 100%;
+    padding: 14px 18px;
+    border-radius: 20px;
+    font-size: 15px;
+    line-height: 1.8;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}
+.msg--character .msg-bubble {
+    border: 1px solid var(--line);
+    border-top-left-radius: 6px;
+    background: var(--paper);
+    box-shadow: 0 8px 24px rgba(58, 43, 27, 0.06);
+}
+.msg--user .msg-bubble {
+    border-top-right-radius: 6px;
+    color: #f7f2e8;
+    background: linear-gradient(135deg, var(--user-1) 0%, var(--user-2) 100%);
+    box-shadow: 0 10px 26px rgba(31, 78, 73, 0.22);
+}
+.msg-text > :first-child { margin-top: 0; }
+.msg-text > :last-child { margin-bottom: 0; }
+.msg-text p { margin: 0 0 0.72em; }
+.msg-text blockquote { margin: 0.6em 0; padding: 0.3em 0.9em; border-left: 3px solid currentColor; opacity: 0.84; }
+.msg-text ul, .msg-text ol { margin: 0.6em 0; padding-left: 1.4em; }
+.inline-code {
+    padding: 1px 5px;
+    border-radius: 5px;
+    background: rgba(36, 92, 86, 0.1);
+    color: var(--accent);
+    font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
+    font-size: 0.88em;
+}
+.msg--user .inline-code { background: rgba(255, 255, 255, 0.16); color: #fff; }
+.msg-bubble a { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
+.live-block {
+    margin: 10px 0;
+    overflow: hidden;
+    border: 1px solid rgba(58, 48, 36, 0.14);
+    border-radius: 14px;
+    background: #f8f3ea;
+    color: var(--ink);
+    text-align: left;
+}
+.live-block:first-child { margin-top: 0; }
+.live-block:last-child { margin-bottom: 0; }
+.live-block-bar {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 10px;
+    border-bottom: 1px solid rgba(58, 48, 36, 0.09);
+    background: rgba(36, 92, 86, 0.07);
+    color: var(--muted);
+    font-size: 11px;
+    letter-spacing: 0.03em;
+}
+.live-dot { width: 7px; height: 7px; border-radius: 50%; background: #3aa17e; box-shadow: 0 0 0 3px rgba(58, 161, 126, 0.14); }
+.live-label { color: var(--accent); font-weight: 700; }
+.live-lang { margin-left: auto; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 10px; opacity: 0.82; }
+.live-frame { display: block; width: 100%; height: 120px; border: 0; background: transparent; }
+.live-source { border-top: 1px solid rgba(58, 48, 36, 0.08); font-size: 12px; }
+.live-source summary { padding: 7px 10px; color: var(--muted); cursor: pointer; user-select: none; }
+.live-source pre { margin: 0; padding: 11px 12px; overflow: auto; max-height: 280px; background: #2c2a25; color: #f1eadf; font-size: 12px; line-height: 1.6; }
+.code-block { margin: 10px 0; overflow: hidden; border: 1px solid rgba(0, 0, 0, 0.12); border-radius: 12px; background: #2c2a25; color: #f1eadf; text-align: left; }
+.code-block:first-child { margin-top: 0; }
+.code-block:last-child { margin-bottom: 0; }
+.code-block-lang { padding: 4px 10px; background: rgba(255, 255, 255, 0.06); color: #cfc5b4; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; }
+.code-block pre { margin: 0; padding: 12px; overflow: auto; font-size: 12.5px; line-height: 1.6; }
+.code-block code, .live-source code { font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace; }
+.msg--system { justify-content: center; }
+.system-pill {
+    max-width: 86%;
+    padding: 5px 12px;
+    border: 1px dashed var(--line);
+    border-radius: 999px;
+    background: rgba(255, 253, 248, 0.72);
+    color: var(--muted);
+    font-size: 12px;
+    text-align: center;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+.empty-chat { padding: 22px; border: 1px dashed var(--line); border-radius: 16px; color: var(--muted); text-align: center; font-size: 13px; }
+.export-footer { padding: 14px 0 48px; color: var(--muted); font-size: 12px; text-align: center; }
+@media (max-width: 640px) {
+    .export-page { padding: 0 14px; }
+    .export-header { padding: 26px 0 18px; }
+    .hero-card { gap: 15px; padding: 20px; border-radius: 22px; }
+    .hero-avatar { width: 64px; height: 64px; border-radius: 18px; font-size: 28px; }
+    .hero-actions { width: 100%; margin-left: 0; }
+    .session-header { gap: 10px; }
+    .session-index { font-size: 28px; }
+    .msg { gap: 9px; }
+    .msg-avatar { width: 34px; height: 34px; border-radius: 12px; font-size: 15px; }
+    .msg-main { max-width: calc(100% - 43px); }
+    .msg-bubble { padding: 12px 14px; border-radius: 18px; font-size: 14.5px; }
+    .session-nav { margin-bottom: 22px; }
+}
+@media print {
+    html { scroll-behavior: auto; }
+    body { background: #fff; color: #111; }
+    .export-page { max-width: none; padding: 0; }
+    .print-button, .session-nav { display: none !important; }
+    .hero-card, .msg-bubble, .live-block { box-shadow: none; }
+    .msg { break-inside: avoid; animation: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto; }
+    .msg { animation: none; }
+}
+`;
+
+function renderExportMessageHtml(message, characterName, nextFrameId) {
+    if (message.isSystem) {
+        return `<div class="msg msg--system" data-role="system"><span class="system-pill">${escapeExportHtml(message.text.trim())}</span></div>`;
+    }
+    const isUser = !!message.isUser;
+    const name = message.name || (isUser ? '用户' : characterName);
+    const initial = String(name).trim().slice(0, 1) || (isUser ? '你' : characterName.slice(0, 1) || '角');
+    const timeText = formatExportDateTime(message.timestamp);
+    const segments = splitExportFencedSegments(message.text);
+    const contentParts = [];
+    for (const segment of segments) {
+        if (segment.type === 'code') {
+            const live = LIVE_FRONTEND_LANGS.has(segment.lang) || (!segment.lang && LIVE_HTML_PATTERN.test(segment.content));
+            if (live) {
+                contentParts.push(renderExportLiveFrame(nextFrameId(), segment.content, segment.lang || 'html', false));
+            } else {
+                contentParts.push(`<div class="code-block"><div class="code-block-lang">${escapeExportHtml(segment.lang || 'code')}</div><pre><code>${escapeExportHtml(segment.content)}</code></pre></div>`);
+            }
+        } else if (LIVE_HTML_PATTERN.test(segment.content)) {
+            contentParts.push(renderExportLiveFrame(nextFrameId(), segment.content, 'html', true));
+        } else {
+            contentParts.push(renderExportPlainText(segment.content));
+        }
+    }
+    const contentHtml = contentParts.join('') || '<p>（空消息）</p>';
+    const roleClass = isUser ? 'msg--user' : 'msg--character';
+    return `<article class="msg ${roleClass}" data-role="${isUser ? 'user' : 'character'}">
+    <div class="msg-avatar" aria-hidden="true">${escapeExportHtml(initial)}</div>
+    <div class="msg-main">
+        <div class="msg-meta">
+            <span class="msg-name">${escapeExportHtml(name)}</span>
+            <span class="msg-role">${isUser ? '用户' : '角色'}</span>
+            ${timeText ? `<time class="msg-time">${escapeExportHtml(timeText)}</time>` : ''}
+        </div>
+        <div class="msg-bubble"><div class="msg-text">${contentHtml}</div></div>
+    </div>
+</article>`;
+}
+
+function renderExportLiveFrameSrcdoc(frameId, code, lang, isRaw) {
+    const resizeScript = `<script>(function(){
+        function sendHeight(){
+            var doc = document.documentElement;
+            var body = document.body;
+            var height = Math.max(doc ? doc.scrollHeight : 0, body ? body.scrollHeight : 0, body ? body.offsetHeight : 0);
+            parent.postMessage({ type: 'st-uas-export-height', id: ${JSON.stringify(frameId)}, height: height }, '*');
+        }
+        window.addEventListener('load', function(){ sendHeight(); setTimeout(sendHeight, 150); setTimeout(sendHeight, 600); });
+        document.addEventListener('click', function(){ setTimeout(sendHeight, 80); }, true);
+        document.addEventListener('input', function(){ setTimeout(sendHeight, 80); }, true);
+        if (window.ResizeObserver) { try { new ResizeObserver(sendHeight).observe(document.body); } catch (error) {} }
+    })();<\/script>`;
+    let bodyContent = '';
+    if (lang === 'js' || lang === 'javascript' || lang === 'mjs') {
+        const safeScript = String(code).replace(/<\/script/gi, '<\\/script');
+        bodyContent = `<div id="app"></div><script>${safeScript}<\/script>`;
+    } else if (lang === 'svg') {
+        bodyContent = `<div style="display:flex;justify-content:center;padding:8px 0;">${code}</div>`;
+    } else {
+        bodyContent = String(code);
+    }
+    return `<!doctype html><html><head><meta charset="utf-8"><style>${EXPORT_FRAME_BASE_CSS}</style></head><body>${bodyContent}${resizeScript}</body></html>`;
+}
+
+function renderExportLiveFrame(frameId, code, lang, isRaw) {
+    const srcdoc = renderExportLiveFrameSrcdoc(frameId, code, lang, isRaw);
+    const label = isRaw ? '含前端代码' : `${lang || 'html'} · 前端效果`;
+    return `<div class="live-block${isRaw ? ' live-block--raw' : ''}">
+    <div class="live-block-bar">
+        <span class="live-dot" aria-hidden="true"></span>
+        <span class="live-label">前端效果预览</span>
+        <span class="live-lang">${escapeExportHtml(label)}</span>
+    </div>
+    <iframe class="live-frame" data-live-id="${escapeExportHtml(frameId)}" sandbox="allow-scripts" loading="lazy" referrerpolicy="no-referrer" title="前端效果预览" srcdoc="${escapeExportHtml(srcdoc)}"></iframe>
+    <details class="live-source"><summary>查看源码</summary><pre><code>${escapeExportHtml(code)}</code></pre></details>
+</div>`;
+}
+
+function buildChatExportDocument({ character, chats, generatedAt = new Date(), tags = [] }) {
+    let frameSequence = 0;
+    const nextFrameId = () => `live-frame-${++frameSequence}`;
+    const characterName = String(character?.name || '角色').trim() || '角色';
+    const initial = characterName.slice(0, 1) || '角';
+    const totalMessages = chats.reduce((sum, chat) => sum + (chat.messages?.length || 0), 0);
+    const generatedText = formatExportDateTime(generatedAt.getTime());
+    const tagHtml = tags.length
+        ? `<div class="hero-tags">${tags.map(tag => `<span class="tag-pill">${escapeExportHtml(tag)}</span>`).join('')}</div>`
+        : '';
+    const sessionsHtml = chats.map((chat, index) => {
+        const messages = Array.isArray(chat.messages) ? chat.messages : [];
+        const timestamps = messages.map(message => message.timestamp).filter(Boolean);
+        const rangeText = timestamps.length
+            ? `${formatExportDateTime(Math.min(...timestamps))}${timestamps.length > 1 ? ` — ${formatExportDateTime(Math.max(...timestamps))}` : ''}`
+            : '';
+        const messagesHtml = messages.length
+            ? messages.map(message => renderExportMessageHtml(message, characterName, nextFrameId)).join('\n')
+            : '<div class="empty-chat">这段聊天没有可显示的消息。</div>';
+        const title = chat.meta?.fileId || chat.meta?.fileName || `聊天记录 ${index + 1}`;
+        return `<section class="session" id="session-${index + 1}">
+    <header class="session-header">
+        <div class="session-index" aria-hidden="true">${String(index + 1).padStart(2, '0')}</div>
+        <div class="session-heading">
+            <h2 class="session-title">${escapeExportHtml(title)}</h2>
+            <div class="session-meta">
+                <span>${messages.length} 条消息</span>
+                ${rangeText ? `<span>${escapeExportHtml(rangeText)}</span>` : ''}
+            </div>
+        </div>
+    </header>
+    <div class="session-messages">
+        ${messagesHtml}
+    </div>
+</section>`;
+    }).join('\n');
+    const navHtml = chats.length > 1
+        ? `<nav class="session-nav" aria-label="聊天记录目录">${chats.map((chat, index) => {
+            const title = chat.meta?.fileId || `聊天 ${index + 1}`;
+            return `<a class="session-nav-link" href="#session-${index + 1}"><span class="session-nav-num">${String(index + 1).padStart(2, '0')}</span><span>${escapeExportHtml(title)}</span></a>`;
+        }).join('')}</nav>`
+        : '';
+    return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeExportHtml(characterName)} · 聊天记录</title>
+<style>${EXPORT_DOCUMENT_CSS}</style>
+</head>
+<body>
+<div class="export-page">
+    <header class="export-header">
+        <div class="hero-card">
+            <div class="hero-avatar" aria-hidden="true">${escapeExportHtml(initial)}</div>
+            <div class="hero-main">
+                <div class="hero-eyebrow">Chat Archive · 聊天记录</div>
+                <h1 class="hero-title">${escapeExportHtml(characterName)}</h1>
+                <div class="hero-subtitle">共 ${chats.length} 段聊天 · ${totalMessages} 条消息 · 导出时间 ${escapeExportHtml(generatedText)}</div>
+                ${tagHtml}
+            </div>
+            <div class="hero-actions">
+                <button type="button" class="print-button" onclick="window.print()">打印 / 导出 PDF</button>
+            </div>
+        </div>
+    </header>
+    ${navHtml}
+    <main>
+        ${sessionsHtml}
+    </main>
+    <footer class="export-footer">由 SillyTavern 聊天导出生成 · 消息中的前端代码在隔离沙盒中预览</footer>
+</div>
+<script>
+(function () {
+    window.addEventListener('message', function (event) {
+        var data = event && event.data;
+        if (!data || data.type !== 'st-uas-export-height' || !data.id) {
+            return;
+        }
+        var frame = document.querySelector('iframe[data-live-id="' + String(data.id).replace(/"/g, '') + '"]');
+        if (!frame) {
+            return;
+        }
+        var height = Number(data.height) || 0;
+        frame.style.height = Math.min(Math.max(height, 44), 2400) + 'px';
+    });
+})();
+<\/script>
+</body>
+</html>`;
+}
+
+function resetExportCharacterState() {
+    exportSelectedAvatar = '';
+    exportChats = [];
+    exportChatsLoading = false;
+    exportChatsError = '';
+    exportChatsRequestSeq++;
+    exportSelectedChatIds.clear();
+    exportInProgress = false;
+}
+
+async function readExportCharacters() {
+    if (exportReadInProgress || exportInProgress) {
+        return;
+    }
+    const ctx = getContext();
+    if (!ctx) {
+        return;
+    }
+    exportReadInProgress = true;
+    refreshUI();
+    try {
+        let list = getCharacterList(ctx);
+        if (!list.length && typeof ctx.getCharacters === 'function') {
+            try {
+                await ctx.getCharacters();
+            } catch (error) {
+                console.warn(`[${MODULE_NAME}] 重新读取角色列表失败`, error);
+            }
+            list = getCharacterList(ctx);
+        }
+        let loadedCount = 0;
+        for (let index = 0; index < list.length; index++) {
+            const character = list[index];
+            if (!character) {
+                continue;
+            }
+            if (character.shallow && typeof ctx.unshallowCharacter === 'function') {
+                try {
+                    await ctx.unshallowCharacter(index);
+                } catch (error) {
+                    console.warn(`[${MODULE_NAME}] 读取角色标签失败：${character.name || character.avatar || index}`, error);
+                }
+            }
+            loadedCount++;
+        }
+        exportCharactersLoaded = true;
+        if (exportSelectedAvatar && !findCharacterByAvatar(ctx, exportSelectedAvatar)) {
+            resetExportCharacterState();
+        }
+        toast('success', `已读取 ${loadedCount} 个角色`);
+    } finally {
+        exportReadInProgress = false;
+        refreshUI();
+    }
+}
+
+async function selectExportCharacter(avatar) {
+    if (exportInProgress) {
+        return;
+    }
+    const ctx = getContext();
+    if (!ctx) {
+        return;
+    }
+    const character = findCharacterByAvatar(ctx, avatar);
+    if (!character) {
+        toast('warning', '找不到该角色，请重新点击「读取角色」');
+        return;
+    }
+    exportSelectedAvatar = avatar;
+    exportSelectedChatIds.clear();
+    exportChats = [];
+    exportChatsError = '';
+    exportChatsLoading = true;
+    const requestSeq = ++exportChatsRequestSeq;
+    refreshUI();
+    try {
+        const response = await fetch('/api/characters/chats', {
+            method: 'POST',
+            headers: ctx?.getRequestHeaders?.() || { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ avatar_url: avatar }),
+            cache: 'no-cache',
+        });
+        if (!response?.ok) {
+            throw new Error(`HTTP ${response?.status || 0}`);
+        }
+        const data = await response.json();
+        if (requestSeq !== exportChatsRequestSeq || exportSelectedAvatar !== avatar) {
+            return;
+        }
+        const rawList = Array.isArray(data)
+            ? data
+            : (data && typeof data === 'object' ? Object.values(data) : []);
+        const chats = rawList
+            .filter(item => item && typeof item === 'object' && (item.file_name || item.file_id))
+            .map(normalizeExportChatMeta)
+            .filter(item => item.fileId);
+        chats.sort((left, right) => right.timestamp - left.timestamp);
+        exportChats = chats;
+        exportChatsError = '';
+    } catch (error) {
+        if (requestSeq !== exportChatsRequestSeq || exportSelectedAvatar !== avatar) {
+            return;
+        }
+        exportChats = [];
+        exportChatsError = error?.message || '读取失败';
+        toast('error', `读取「${character.name || avatar}」的聊天记录失败：${exportChatsError}`);
+    } finally {
+        if (requestSeq === exportChatsRequestSeq && exportSelectedAvatar === avatar) {
+            exportChatsLoading = false;
+            refreshUI();
+        }
+    }
+}
+
+function updateExportChatSelectionUI() {
+    const existingIds = new Set(exportChats.map(chat => chat.fileId));
+    for (const id of [...exportSelectedChatIds]) {
+        if (!existingIds.has(id)) {
+            exportSelectedChatIds.delete(id);
+        }
+    }
+    document.querySelectorAll('#st-uas-export-chat-list .st-uas-export-chat-item').forEach(row => {
+        const id = row.dataset.fileId || '';
+        const checked = !!id && exportSelectedChatIds.has(id);
+        row.classList.toggle('is-selected', checked);
+        const checkbox = row.querySelector('input[data-role="export-chat-checkbox"]');
+        if (checkbox instanceof HTMLInputElement) {
+            checkbox.checked = checked;
+            checkbox.disabled = exportInProgress;
+        }
+    });
+    const total = exportChats.length;
+    const selected = exportSelectedChatIds.size;
+    const selectAll = document.getElementById('st-uas-export-select-all');
+    if (selectAll instanceof HTMLInputElement) {
+        selectAll.disabled = exportInProgress || exportChatsLoading || total === 0;
+        selectAll.checked = total > 0 && selected === total;
+        selectAll.indeterminate = selected > 0 && selected < total;
+    }
+    const statusEl = document.getElementById('st-uas-export-chat-status');
+    if (statusEl) {
+        if (exportInProgress) {
+            statusEl.textContent = '正在生成 HTML…';
+        } else if (exportChatsLoading) {
+            statusEl.textContent = '正在读取聊天记录…';
+        } else if (total > 0) {
+            statusEl.textContent = `已选 ${selected} / ${total} 段聊天`;
+        } else {
+            statusEl.textContent = '选择要导出的聊天记录';
+        }
+    }
+    const exportButton = document.getElementById('st-uas-export-chats-btn');
+    if (exportButton) {
+        exportButton.disabled = exportInProgress || exportChatsLoading || selected === 0;
+        exportButton.textContent = exportInProgress ? '正在导出…' : '导出 HTML';
+    }
+    const readButton = document.getElementById('st-uas-export-read-characters');
+    if (readButton) {
+        readButton.disabled = exportReadInProgress || exportInProgress;
+    }
+}
+
+function createExportAvatarElement(ctx, character, extraClass = '') {
+    const avatar = character?.avatar || '';
+    const name = character?.name || avatar || '角色';
+    const avatarBox = document.createElement('div');
+    avatarBox.className = `st-uas-char-avatar st-uas-export-char-avatar${extraClass ? ` ${extraClass}` : ''}`;
+    const initial = document.createElement('span');
+    initial.textContent = name.trim().slice(0, 1) || '?';
+    avatarBox.appendChild(initial);
+    let thumbnailUrl = '';
+    try {
+        thumbnailUrl = typeof ctx?.getThumbnailUrl === 'function' ? ctx.getThumbnailUrl('avatar', avatar) : '';
+    } catch {
+        thumbnailUrl = '';
+    }
+    if (thumbnailUrl) {
+        const image = document.createElement('img');
+        image.alt = '';
+        image.loading = 'lazy';
+        image.src = thumbnailUrl;
+        image.addEventListener('error', () => image.remove());
+        avatarBox.appendChild(image);
+    }
+    return avatarBox;
+}
+
+function renderExportSelectedCharacter(ctx, character) {
+    const container = document.getElementById('st-uas-export-selected-char');
+    if (!container) {
+        return;
+    }
+    container.textContent = '';
+    const label = document.createElement('span');
+    label.className = 'st-uas-export-selected-label';
+    label.textContent = '已选角色';
+    const name = document.createElement('span');
+    name.className = 'st-uas-export-selected-name';
+    name.textContent = character?.name || character?.avatar || '角色';
+    container.append(label, name);
+    for (const tag of getCharacterTags(character, ctx)) {
+        const tagEl = document.createElement('span');
+        tagEl.className = 'st-uas-char-tag';
+        tagEl.textContent = tag;
+        container.appendChild(tagEl);
+    }
+}
+
+function renderExportPanel(ctx, state) {
+    const panel = document.querySelector('[data-tab-panel="reserve"]');
+    if (!panel) {
+        return;
+    }
+    const characters = getCharacterList(ctx);
+    if (exportSelectedAvatar && !characters.some(character => character?.avatar === exportSelectedAvatar)) {
+        resetExportCharacterState();
+    }
+    const readButton = document.getElementById('st-uas-export-read-characters');
+    const statusEl = document.getElementById('st-uas-export-status');
+    if (readButton) {
+        readButton.disabled = exportReadInProgress || exportInProgress;
+        const label = readButton.querySelector('span') || readButton;
+        label.textContent = exportReadInProgress ? '读取中…' : '读取角色';
+    }
+    if (statusEl) {
+        if (exportInProgress) {
+            statusEl.textContent = '正在生成 HTML…';
+        } else if (exportReadInProgress) {
+            statusEl.textContent = '正在读取本地角色…';
+        } else if (exportCharactersLoaded) {
+            statusEl.textContent = `已读取 ${characters.length} 个角色`;
+        } else {
+            statusEl.textContent = '点击读取本地角色';
+        }
+    }
+    const charListEl = document.getElementById('st-uas-export-char-list');
+    const emptyEl = document.getElementById('st-uas-export-empty');
+    const emptyTitle = document.getElementById('st-uas-export-empty-title');
+    const emptyDesc = document.getElementById('st-uas-export-empty-desc');
+    if (charListEl && emptyEl) {
+        charListEl.textContent = '';
+        const hasCharacters = exportCharactersLoaded && characters.length > 0;
+        charListEl.hidden = !hasCharacters;
+        emptyEl.hidden = hasCharacters;
+        if (!hasCharacters) {
+            if (emptyTitle) {
+                emptyTitle.textContent = exportCharactersLoaded ? '本地没有角色卡' : '尚未读取角色';
+            }
+            if (emptyDesc) {
+                emptyDesc.textContent = exportCharactersLoaded
+                    ? '请先在酒馆里创建或导入角色卡，再点击上方「读取角色」。'
+                    : '点击上方「读取角色」显示本地角色列表。';
+            }
+        } else {
+            for (const character of characters) {
+                if (!character?.avatar) {
+                    continue;
+                }
+                const isSelected = character.avatar === exportSelectedAvatar;
+                const row = document.createElement('button');
+                row.type = 'button';
+                row.className = `st-uas-export-char-row${isSelected ? ' is-selected' : ''}`;
+                row.dataset.action = 'select-export-character';
+                row.dataset.avatar = character.avatar;
+                row.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
+                const avatarBox = createExportAvatarElement(ctx, character);
+                const info = document.createElement('div');
+                info.className = 'st-uas-export-char-info';
+                const nameLine = document.createElement('div');
+                nameLine.className = 'st-uas-export-char-name-line';
+                const nameEl = document.createElement('span');
+                nameEl.className = 'st-uas-export-char-name';
+                nameEl.textContent = character.name || character.avatar;
+                nameLine.appendChild(nameEl);
+                for (const tag of getCharacterTags(character, ctx)) {
+                    const tagEl = document.createElement('span');
+                    tagEl.className = 'st-uas-char-tag';
+                    tagEl.textContent = tag;
+                    nameLine.appendChild(tagEl);
+                }
+                const hint = document.createElement('div');
+                hint.className = 'st-uas-export-char-hint';
+                hint.textContent = isSelected ? '已选择，点击可刷新聊天记录' : '点击读取该角色的聊天记录';
+                info.append(nameLine, hint);
+                row.append(avatarBox, info);
+                charListEl.appendChild(row);
+            }
+        }
+    }
+
+    const chatArea = document.getElementById('st-uas-export-chat-area');
+    if (!chatArea) {
+        return;
+    }
+    const selectedCharacter = exportSelectedAvatar
+        ? characters.find(character => character?.avatar === exportSelectedAvatar)
+        : null;
+    if (!selectedCharacter) {
+        chatArea.hidden = true;
+        return;
+    }
+    chatArea.hidden = false;
+    renderExportSelectedCharacter(ctx, selectedCharacter);
+
+    const chatListEl = document.getElementById('st-uas-export-chat-list');
+    const chatEmptyEl = document.getElementById('st-uas-export-chat-empty');
+    const chatEmptyTitle = document.getElementById('st-uas-export-chat-empty-title');
+    const chatEmptyDesc = document.getElementById('st-uas-export-chat-empty-desc');
+    if (chatListEl && chatEmptyEl) {
+        chatListEl.textContent = '';
+        if (exportChatsLoading) {
+            chatListEl.hidden = true;
+            chatEmptyEl.hidden = false;
+            if (chatEmptyTitle) {
+                chatEmptyTitle.textContent = '正在读取聊天记录…';
+            }
+            if (chatEmptyDesc) {
+                chatEmptyDesc.textContent = '请稍候。';
+            }
+        } else if (exportChatsError) {
+            chatListEl.hidden = true;
+            chatEmptyEl.hidden = false;
+            if (chatEmptyTitle) {
+                chatEmptyTitle.textContent = '读取聊天记录失败';
+            }
+            if (chatEmptyDesc) {
+                chatEmptyDesc.textContent = exportChatsError;
+            }
+        } else if (!exportChats.length) {
+            chatListEl.hidden = true;
+            chatEmptyEl.hidden = false;
+            if (chatEmptyTitle) {
+                chatEmptyTitle.textContent = '该角色还没有聊天记录';
+            }
+            if (chatEmptyDesc) {
+                chatEmptyDesc.textContent = '先在酒馆里和该角色聊天，再回来点击角色刷新。';
+            }
+        } else {
+            chatEmptyEl.hidden = true;
+            chatListEl.hidden = false;
+            for (const chat of exportChats) {
+                const checked = exportSelectedChatIds.has(chat.fileId);
+                const item = document.createElement('label');
+                item.className = `st-uas-export-chat-item${checked ? ' is-selected' : ''}`;
+                item.dataset.fileId = chat.fileId;
+                const checkbox = document.createElement('input');
+                checkbox.type = 'checkbox';
+                checkbox.dataset.role = 'export-chat-checkbox';
+                checkbox.value = chat.fileId;
+                checkbox.checked = checked;
+                checkbox.disabled = exportInProgress;
+                checkbox.setAttribute('aria-label', `选择导出聊天 ${chat.fileId}`);
+                const body = document.createElement('div');
+                body.className = 'st-uas-export-chat-body';
+                const titleLine = document.createElement('div');
+                titleLine.className = 'st-uas-export-chat-title-line';
+                const title = document.createElement('span');
+                title.className = 'st-uas-export-chat-title';
+                title.textContent = chat.fileId || chat.fileName;
+                title.title = chat.fileId || chat.fileName;
+                titleLine.appendChild(title);
+                if (chat.count) {
+                    const count = document.createElement('span');
+                    count.className = 'st-uas-export-chat-count';
+                    count.textContent = `${chat.count} 条`;
+                    titleLine.appendChild(count);
+                }
+                const timeText = formatExportDateTime(chat.timestamp);
+                if (timeText) {
+                    const time = document.createElement('span');
+                    time.className = 'st-uas-export-chat-time';
+                    time.textContent = timeText;
+                    titleLine.appendChild(time);
+                }
+                const preview = document.createElement('div');
+                preview.className = 'st-uas-export-chat-preview';
+                preview.textContent = chat.preview || '（无消息预览）';
+                body.append(titleLine, preview);
+                item.append(checkbox, body);
+                chatListEl.appendChild(item);
+            }
+        }
+    }
+    updateExportChatSelectionUI();
+}
+
+function buildExportFileName(characterName) {
+    const now = new Date();
+    const pad = number => String(number).padStart(2, '0');
+    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+    const safeName = String(characterName || '角色').replace(/[\\/:*?"<>|\r\n\t]/g, '_').trim() || '角色';
+    return `${safeName}-聊天记录-${stamp}.html`;
+}
+
+function downloadHtmlFile(html, fileName) {
+    const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fileName;
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+async function exportSelectedChats() {
+    if (exportInProgress) {
+        return;
+    }
+    const ctx = getContext();
+    if (!ctx) {
+        return;
+    }
+    const character = exportSelectedAvatar ? findCharacterByAvatar(ctx, exportSelectedAvatar) : null;
+    if (!character) {
+        toast('warning', '请先选择要导出聊天记录的角色');
+        return;
+    }
+    const selectedChats = exportChats.filter(chat => exportSelectedChatIds.has(chat.fileId));
+    if (!selectedChats.length) {
+        toast('warning', '请先勾选要导出的聊天记录');
+        return;
+    }
+    exportInProgress = true;
+    updateExportChatSelectionUI();
+    const statusEl = document.getElementById('st-uas-export-status');
+    if (statusEl) {
+        statusEl.textContent = '正在生成 HTML…';
+    }
+    try {
+        const results = [];
+        const failed = [];
+        for (const chat of selectedChats) {
+            try {
+                const response = await fetch('/api/chats/get', {
+                    method: 'POST',
+                    headers: ctx?.getRequestHeaders?.() || { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        ch_name: character.name || '',
+                        file_name: chat.fileId,
+                        avatar_url: character.avatar,
+                    }),
+                    cache: 'no-cache',
+                });
+                if (!response?.ok) {
+                    throw new Error(`HTTP ${response?.status || 0}`);
+                }
+                const raw = await response.json();
+                const messages = normalizeExportMessages(raw);
+                results.push({ meta: chat, messages });
+            } catch (error) {
+                failed.push({ chat, message: error?.message || '读取失败' });
+            }
+        }
+        if (!results.length) {
+            throw new Error(`所选聊天记录读取失败：${failed.map(item => item.chat.fileId).join('、')}`);
+        }
+        const html = buildChatExportDocument({
+            character,
+            chats: results,
+            generatedAt: new Date(),
+            tags: getCharacterTags(character, ctx),
+        });
+        const fileName = buildExportFileName(character.name || '角色');
+        downloadHtmlFile(html, fileName);
+        if (failed.length) {
+            toast('warning', `已导出 ${results.length} 段聊天，${failed.length} 段读取失败：${failed.map(item => item.chat.fileId).join('、')}`);
+        } else {
+            toast('success', `已导出 ${results.length} 段聊天为 HTML：${fileName}`);
+        }
+    } catch (error) {
+        console.error(`[${MODULE_NAME}] 导出聊天记录失败`, error);
+        toast('error', `导出聊天记录失败：${error?.message || '未知错误'}`);
+    } finally {
+        exportInProgress = false;
+        updateExportChatSelectionUI();
+        const status = document.getElementById('st-uas-export-status');
+        if (status) {
+            status.textContent = exportCharactersLoaded
+                ? `已读取 ${getCharacterList(ctx).length} 个角色`
+                : '点击读取本地角色';
+        }
     }
 }
 
@@ -1541,7 +3469,7 @@ function ensurePanel() {
             <div class="st-uas-tabs" role="tablist" aria-label="功能切换">
                 <button type="button" class="st-uas-tab is-active" data-tab="api" role="tab" aria-selected="true">API切换</button>
                 <button type="button" class="st-uas-tab" data-tab="characters" role="tab" aria-selected="false">角色切换</button>
-                <button type="button" class="st-uas-tab" data-tab="reserve" role="tab" aria-selected="false">预留</button>
+                <button type="button" class="st-uas-tab" data-tab="reserve" role="tab" aria-selected="false">聊天导出</button>
             </div>
             <div class="st-uas-body">
                 <div class="st-uas-tab-panel" data-tab-panel="api">
@@ -1621,9 +3549,13 @@ function ensurePanel() {
                         <button type="button" class="st-uas-btn st-uas-btn-primary" id="st-uas-read-characters">
                             <i class="fa-solid fa-address-book" aria-hidden="true"></i><span>读取角色卡</span>
                         </button>
+                        <button type="button" class="st-uas-btn st-uas-btn-delete-toggle" id="st-uas-delete-characters" title="删除角色" aria-label="删除角色" aria-pressed="false">
+                            <i class="fa-solid fa-trash-can" aria-hidden="true"></i><span class="st-uas-delete-mode-label" hidden>删除角色</span>
+                        </button>
+                        <button type="button" class="st-uas-btn st-uas-btn-small st-uas-btn-delete-cancel" id="st-uas-delete-cancel-mode" hidden>取消多选</button>
                         <span class="st-uas-char-status" id="st-uas-char-status">点击读取本地角色卡</span>
                     </div>
-                    <div class="st-uas-field-note st-uas-char-note">读取后自动匹配角色卡默认世界书、自带标签与角色卡正则；可点「绑定世界书栏目（可多选）/ 绑定预设」设置切换模板，不会修改角色卡。</div>
+                    <div class="st-uas-field-note st-uas-char-note">读取后自动匹配角色卡默认世界书、角色卡标签与酒馆里手动贴的标签、角色卡正则；可点「绑定世界书栏目（可多选）/ 绑定预设」设置切换模板，不会修改角色卡。</div>
                     <div class="st-uas-char-list" id="st-uas-char-list" hidden></div>
                     <div class="st-uas-empty st-uas-char-empty" id="st-uas-char-empty">
                         <i class="fa-solid fa-user-group" aria-hidden="true"></i>
@@ -1632,11 +3564,47 @@ function ensurePanel() {
                     </div>
                 </div>
                 <div class="st-uas-tab-panel" data-tab-panel="reserve" hidden>
-                    <div class="st-uas-reserve">
-                        <i class="fa-regular fa-clock" aria-hidden="true"></i>
-                        <div>第三板块暂未开放</div>
-                        <small>后续功能敬请期待。</small>
+                    <div class="st-uas-char-toolbar">
+                        <button type="button" class="st-uas-btn st-uas-btn-primary" id="st-uas-export-read-characters">
+                            <i class="fa-solid fa-address-book" aria-hidden="true"></i><span>读取角色</span>
+                        </button>
+                        <span class="st-uas-char-status" id="st-uas-export-status">点击读取本地角色</span>
                     </div>
+                    <div class="st-uas-field-note st-uas-export-note">选择角色后读取其本地聊天记录，可多选导出为美化 HTML；导出文件会区分用户与角色对话，消息中的前端代码会以隔离预览呈现，全程不调用 AI 接口。</div>
+                    <div class="st-uas-export-char-list" id="st-uas-export-char-list" hidden></div>
+                    <div class="st-uas-empty st-uas-export-empty" id="st-uas-export-empty">
+                        <i class="fa-solid fa-comments" aria-hidden="true"></i>
+                        <div id="st-uas-export-empty-title">尚未读取角色</div>
+                        <small id="st-uas-export-empty-desc">点击上方「读取角色」显示本地角色列表。</small>
+                    </div>
+                    <div class="st-uas-export-chat-area" id="st-uas-export-chat-area" hidden>
+                        <div class="st-uas-export-selected-char" id="st-uas-export-selected-char"></div>
+                        <div class="st-uas-export-chat-toolbar">
+                            <label class="st-uas-export-select-all">
+                                <input type="checkbox" id="st-uas-export-select-all">
+                                <span>全选</span>
+                            </label>
+                            <span class="st-uas-export-chat-status" id="st-uas-export-chat-status">选择要导出的聊天记录</span>
+                            <button type="button" class="st-uas-btn st-uas-btn-primary st-uas-btn-small" id="st-uas-export-chats-btn" disabled>导出 HTML</button>
+                        </div>
+                        <div class="st-uas-export-chat-list" id="st-uas-export-chat-list" hidden></div>
+                        <div class="st-uas-empty st-uas-export-chat-empty" id="st-uas-export-chat-empty" hidden>
+                            <i class="fa-regular fa-folder-open" aria-hidden="true"></i>
+                            <div id="st-uas-export-chat-empty-title">暂无聊天记录</div>
+                            <small id="st-uas-export-chat-empty-desc"></small>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+        <div class="st-uas-delete-confirm" id="st-uas-delete-confirm" hidden role="alertdialog" aria-modal="true" aria-labelledby="st-uas-delete-confirm-title">
+            <div class="st-uas-delete-dialog">
+                <div class="st-uas-delete-dialog-title" id="st-uas-delete-confirm-title">确认删除角色？</div>
+                <div class="st-uas-delete-dialog-body" id="st-uas-delete-confirm-body"></div>
+                <div class="st-uas-delete-dialog-warning">此操作不可恢复：将永久删除所选角色卡、全部对话记录、角色专属世界书、角色卡正则与相关缓存；不会删除或修改任何预设。</div>
+                <div class="st-uas-delete-dialog-actions">
+                    <button type="button" class="st-uas-btn" id="st-uas-delete-confirm-cancel" data-action="cancel-delete-characters">取消</button>
+                    <button type="button" class="st-uas-btn st-uas-btn-danger-solid" id="st-uas-delete-confirm-ok" data-action="confirm-delete-characters">确认删除</button>
                 </div>
             </div>
         </div>
@@ -1653,7 +3621,17 @@ function ensurePanel() {
     const fetchModelsButton = $id('st-uas-fetch-models');
     const list = $id('st-uas-list');
     const readCharactersButton = $id('st-uas-read-characters');
+    const deleteCharactersButton = $id('st-uas-delete-characters');
+    const deleteCancelModeButton = $id('st-uas-delete-cancel-mode');
+    const deleteConfirmModal = $id('st-uas-delete-confirm');
+    const deleteConfirmCancel = $id('st-uas-delete-confirm-cancel');
+    const deleteConfirmOk = $id('st-uas-delete-confirm-ok');
     const characterList = $id('st-uas-char-list');
+    const exportReadButton = $id('st-uas-export-read-characters');
+    const exportCharList = $id('st-uas-export-char-list');
+    const exportChatList = $id('st-uas-export-chat-list');
+    const exportSelectAll = $id('st-uas-export-select-all');
+    const exportChatButton = $id('st-uas-export-chats-btn');
 
     overlay.addEventListener('click', event => {
         if (event.target === overlay) {
@@ -1716,8 +3694,94 @@ function ensurePanel() {
     readCharactersButton?.addEventListener('click', () => {
         readLocalCharacters();
     });
+    deleteCharactersButton?.addEventListener('click', async () => {
+        if (deleteInProgress) {
+            return;
+        }
+        if (!deleteMode) {
+            deleteMode = true;
+            selectedDeleteAvatars.clear();
+            expandedCharacterAvatar = null;
+            pendingCharacterBindFocus = '';
+            bindingEditState = null;
+            refreshUI();
+            return;
+        }
+        if (!selectedDeleteAvatars.size) {
+            toast('warning', '请先勾选要删除的角色');
+            return;
+        }
+        await openDeleteConfirmDialog();
+    });
+    deleteCancelModeButton?.addEventListener('click', () => {
+        if (deleteInProgress) {
+            return;
+        }
+        exitDeleteMode();
+    });
+    deleteConfirmCancel?.addEventListener('click', () => {
+        if (deleteInProgress) {
+            return;
+        }
+        closeDeleteConfirmDialog();
+    });
+    deleteConfirmOk?.addEventListener('click', () => {
+        executeCharacterDeletion();
+    });
+    deleteConfirmModal?.addEventListener('click', event => {
+        if (event.target === deleteConfirmModal && !deleteInProgress) {
+            closeDeleteConfirmDialog();
+        }
+    });
     characterList?.addEventListener('click', onCharacterListClick);
     characterList?.addEventListener('change', onCharacterListChange);
+    exportReadButton?.addEventListener('click', () => {
+        readExportCharacters();
+    });
+    exportCharList?.addEventListener('click', event => {
+        const target = event.target instanceof Element
+            ? event.target.closest('[data-action="select-export-character"]')
+            : null;
+        if (!target || exportInProgress) {
+            return;
+        }
+        const avatar = target.dataset.avatar || '';
+        if (avatar) {
+            selectExportCharacter(avatar);
+        }
+    });
+    exportChatList?.addEventListener('change', event => {
+        const target = event.target;
+        if (!(target instanceof HTMLInputElement) || target.dataset.role !== 'export-chat-checkbox') {
+            return;
+        }
+        const fileId = target.value || target.closest('.st-uas-export-chat-item')?.dataset.fileId || '';
+        if (!fileId || exportInProgress) {
+            return;
+        }
+        if (target.checked) {
+            exportSelectedChatIds.add(fileId);
+        } else {
+            exportSelectedChatIds.delete(fileId);
+        }
+        updateExportChatSelectionUI();
+    });
+    exportSelectAll?.addEventListener('change', event => {
+        const target = event.target;
+        if (!(target instanceof HTMLInputElement) || exportInProgress) {
+            return;
+        }
+        exportSelectedChatIds.clear();
+        if (target.checked) {
+            for (const chat of exportChats) {
+                exportSelectedChatIds.add(chat.fileId);
+            }
+        }
+        updateExportChatSelectionUI();
+    });
+    exportChatButton?.addEventListener('click', () => {
+        exportSelectedChats();
+    });
 
     return overlay;
 }
@@ -1755,6 +3819,12 @@ function closePanel() {
     if (!overlay || overlay.hidden) {
         return;
     }
+    if (deleteInProgress) {
+        return;
+    }
+    closeDeleteConfirmDialog();
+    deleteMode = false;
+    selectedDeleteAvatars.clear();
     overlay.classList.remove('is-open');
     overlay.hidden = true;
     document.body.style.overflow = bodyOverflowBeforeOpen || '';
@@ -2425,18 +4495,52 @@ function renderCharacterList(ctx, state) {
     const emptyTitle = document.getElementById('st-uas-char-empty-title');
     const emptyDesc = document.getElementById('st-uas-char-empty-desc');
     const readButton = document.getElementById('st-uas-read-characters');
+    const deleteButton = document.getElementById('st-uas-delete-characters');
+    const deleteCancelModeButton = document.getElementById('st-uas-delete-cancel-mode');
     const statusEl = document.getElementById('st-uas-char-status');
+    const scrollContainer = listEl?.closest?.('.st-uas-body') || null;
+    const preservedScrollTop = scrollContainer ? scrollContainer.scrollTop : 0;
     const characters = getCharacterList(ctx);
+
+    if (selectedDeleteAvatars.size) {
+        const existingAvatars = new Set(characters.map(character => character?.avatar).filter(Boolean));
+        for (const avatar of [...selectedDeleteAvatars]) {
+            if (!existingAvatars.has(avatar)) {
+                selectedDeleteAvatars.delete(avatar);
+            }
+        }
+    }
 
     if (readButton) {
         readButton.disabled = characterReadInProgress;
         const label = readButton.querySelector('span') || readButton;
         label.textContent = characterReadInProgress ? '读取中…' : '读取角色卡';
     }
+    if (deleteButton) {
+        deleteButton.disabled = deleteInProgress;
+        deleteButton.classList.toggle('is-danger', deleteMode);
+        deleteButton.setAttribute('aria-pressed', deleteMode ? 'true' : 'false');
+        deleteButton.title = deleteMode ? '删除已勾选的角色' : '删除角色';
+        deleteButton.setAttribute('aria-label', '删除角色');
+        const deleteLabel = deleteButton.querySelector('.st-uas-delete-mode-label');
+        if (deleteLabel) {
+            deleteLabel.hidden = !deleteMode;
+        }
+        const deleteIcon = deleteButton.querySelector('i');
+        if (deleteIcon) {
+            deleteIcon.hidden = deleteMode;
+        }
+    }
+    if (deleteCancelModeButton) {
+        deleteCancelModeButton.hidden = !deleteMode;
+        deleteCancelModeButton.disabled = deleteInProgress;
+    }
     if (statusEl) {
         statusEl.textContent = characterReadInProgress
             ? '正在读取本地角色卡…'
-            : (charactersLoaded ? `已读取 ${characters.length} 张角色卡` : '点击读取本地角色卡');
+            : (deleteMode
+                ? `多选删除：已选 ${selectedDeleteAvatars.size} 个角色`
+                : (charactersLoaded ? `已读取 ${characters.length} 张角色卡` : '点击读取本地角色卡'));
     }
     if (!listEl || !emptyEl) {
         return;
@@ -2477,8 +4581,16 @@ function renderCharacterList(ctx, state) {
     const currentAvatar = getCurrentCharacterAvatar(ctx);
     const worldNames = getWorldBookNames();
     const presetNames = getPresetNames();
+    let orderedCharacters = characters.slice();
+    if (currentAvatar) {
+        const currentIndex = orderedCharacters.findIndex(character => character?.avatar === currentAvatar);
+        if (currentIndex > 0) {
+            const [currentCharacter] = orderedCharacters.splice(currentIndex, 1);
+            orderedCharacters = [currentCharacter, ...orderedCharacters];
+        }
+    }
 
-    for (const character of characters) {
+    for (const character of orderedCharacters) {
         if (!character) {
             continue;
         }
@@ -2487,16 +4599,32 @@ function renderCharacterList(ctx, state) {
         const binding = avatar ? (state.characterBindings?.[avatar] || {}) : {};
         const isCurrent = !!currentAvatar && avatar === currentAvatar;
         const regexScripts = getCharacterRegexScripts(character);
-        const tags = getCharacterTags(character);
+        const tags = getCharacterTags(character, ctx);
         const worldInfo = getEffectiveWorldsForCharacter(ctx, character);
         const boundWorlds = Array.isArray(binding.worldBooks) ? binding.worldBooks : [];
 
+        const selectedForDeletion = deleteMode && selectedDeleteAvatars.has(avatar);
         const row = document.createElement('article');
-        row.className = `st-uas-char-item${isCurrent ? ' is-active' : ''}`;
+        row.className = `st-uas-char-item${isCurrent ? ' is-active' : ''}${deleteMode ? ' is-delete-mode' : ''}${selectedForDeletion ? ' is-selected' : ''}`;
         row.dataset.avatar = avatar;
 
         const top = document.createElement('div');
         top.className = 'st-uas-char-top';
+
+        if (deleteMode) {
+            const selectWrap = document.createElement('label');
+            selectWrap.className = 'st-uas-char-select';
+            selectWrap.title = selectedForDeletion ? '取消选择' : '选择删除';
+            const checkbox = document.createElement('input');
+            checkbox.type = 'checkbox';
+            checkbox.className = 'st-uas-char-select-input';
+            checkbox.dataset.role = 'char-delete-checkbox';
+            checkbox.checked = selectedForDeletion;
+            checkbox.disabled = deleteInProgress;
+            checkbox.setAttribute('aria-label', `选择删除 ${name}`);
+            selectWrap.appendChild(checkbox);
+            top.appendChild(selectWrap);
+        }
 
         const avatarBox = document.createElement('div');
         avatarBox.className = 'st-uas-char-avatar';
@@ -2591,6 +4719,7 @@ function renderCharacterList(ctx, state) {
 
         const actions = document.createElement('div');
         actions.className = 'st-uas-char-actions';
+        actions.hidden = deleteMode;
         const bindWorldButton = document.createElement('button');
         bindWorldButton.type = 'button';
         bindWorldButton.className = 'st-uas-btn st-uas-btn-small';
@@ -2608,7 +4737,7 @@ function renderCharacterList(ctx, state) {
 
         const bindPanel = document.createElement('div');
         bindPanel.className = 'st-uas-char-bind';
-        bindPanel.hidden = expandedCharacterAvatar !== avatar;
+        bindPanel.hidden = deleteMode || expandedCharacterAvatar !== avatar;
 
         const worldField = document.createElement('div');
         worldField.className = 'st-uas-field';
@@ -2703,6 +4832,14 @@ function renderCharacterList(ctx, state) {
             });
         }
     }
+    if (scrollContainer) {
+        scrollContainer.scrollTop = preservedScrollTop;
+        requestAnimationFrame(() => {
+            if (scrollContainer.isConnected) {
+                scrollContainer.scrollTop = preservedScrollTop;
+            }
+        });
+    }
 }
 
 async function cancelCharacterBindingEdit(avatar) {
@@ -2750,6 +4887,22 @@ async function onCharacterListClick(event) {
         return;
     }
     const action = actionButton.dataset.action;
+    if (deleteMode) {
+        if (action === 'switch-character') {
+            event.preventDefault();
+            if (selectedDeleteAvatars.has(avatar)) {
+                selectedDeleteAvatars.delete(avatar);
+            } else {
+                selectedDeleteAvatars.add(avatar);
+            }
+            updateDeleteSelectionUI();
+            return;
+        }
+        if (action === 'toggle-char-bind' || action === 'cancel-char-bind') {
+            event.preventDefault();
+            return;
+        }
+    }
     if (action === 'switch-character') {
         event.preventDefault();
         await switchCharacterTo(avatar);
@@ -2814,6 +4967,19 @@ async function onCharacterListChange(event) {
     const character = findCharacterByAvatar(ctx, avatar);
     const name = character?.name || avatar;
     const isCurrent = getCurrentCharacterAvatar(ctx) === avatar;
+
+    if (target instanceof HTMLInputElement && target.dataset.role === 'char-delete-checkbox') {
+        if (!deleteMode) {
+            return;
+        }
+        if (target.checked) {
+            selectedDeleteAvatars.add(avatar);
+        } else {
+            selectedDeleteAvatars.delete(avatar);
+        }
+        updateDeleteSelectionUI();
+        return;
+    }
 
     if (target instanceof HTMLInputElement && target.dataset.role === 'char-world-checkbox') {
         if (bindingEditState?.avatar === avatar) {
@@ -2934,6 +5100,7 @@ function refreshUI() {
     renderList(state, target, mainApi);
     syncTabUI();
     renderCharacterList(ctx, state);
+    renderExportPanel(ctx, state);
 }
 
 function renderList(state, target, mainApi) {
@@ -3097,7 +5264,7 @@ function tryInsertWandItem() {
 
     const label = document.createElement('span');
     label.className = 'st-uas-wand-label';
-    label.textContent = 'API地址';
+    label.textContent = '快捷格';
 
     item.append(icon, label);
     item.addEventListener('click', () => openPanel());
@@ -3204,6 +5371,12 @@ function bindGlobalHandlers() {
         if (overlay && !overlay.hidden) {
             event.preventDefault();
             event.stopPropagation();
+            if (deleteConfirmOpen) {
+                if (!deleteInProgress) {
+                    closeDeleteConfirmDialog();
+                }
+                return;
+            }
             closePanel();
         }
     }, true);
