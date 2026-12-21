@@ -48,6 +48,7 @@ let charactersLoaded = false;
 let characterReadInProgress = false;
 let expandedCharacterAvatar = null;
 let pendingCharacterBindFocus = '';
+let pendingCharacterScrollAvatar = '';
 let bindingEditState = null;
 const originalCharacterWorlds = new Map();
 const originalCharacterExtras = new Map();
@@ -62,6 +63,8 @@ let stScriptModulePromise = null;
 let exportCharactersLoaded = false;
 let exportReadInProgress = false;
 let exportSelectedAvatar = '';
+let exportView = 'characters';
+let exportListScrollTop = 0;
 let exportChats = [];
 let exportChatsLoading = false;
 let exportChatsError = '';
@@ -2883,6 +2886,8 @@ function buildChatExportDocument({ character, chats, generatedAt = new Date(), t
 
 function resetExportCharacterState() {
     exportSelectedAvatar = '';
+    exportView = 'characters';
+    exportListScrollTop = 0;
     exportChats = [];
     exportChatsLoading = false;
     exportChatsError = '';
@@ -2950,13 +2955,22 @@ async function selectExportCharacter(avatar) {
         toast('warning', '找不到该角色，请重新点击「读取角色」');
         return;
     }
+    const scrollBody = document.querySelector('.st-uas-body');
+    if (scrollBody && exportView !== 'chats') {
+        exportListScrollTop = scrollBody.scrollTop;
+    }
     exportSelectedAvatar = avatar;
+    exportView = 'chats';
     exportSelectedChatIds.clear();
     exportChats = [];
     exportChatsError = '';
     exportChatsLoading = true;
     const requestSeq = ++exportChatsRequestSeq;
     refreshUI();
+    const scrollBodyAfterOpen = document.querySelector('.st-uas-body');
+    if (scrollBodyAfterOpen) {
+        scrollBodyAfterOpen.scrollTop = 0;
+    }
     try {
         const response = await fetch('/api/characters/chats', {
             method: 'POST',
@@ -3042,6 +3056,10 @@ function updateExportChatSelectionUI() {
     if (readButton) {
         readButton.disabled = exportReadInProgress || exportInProgress;
     }
+    const backButton = document.getElementById('st-uas-export-back');
+    if (backButton) {
+        backButton.disabled = exportInProgress;
+    }
 }
 
 function createExportAvatarElement(ctx, character, extraClass = '') {
@@ -3075,9 +3093,10 @@ function renderExportSelectedCharacter(ctx, character) {
         return;
     }
     container.textContent = '';
+    container.appendChild(createExportAvatarElement(ctx, character, 'st-uas-export-selected-avatar'));
     const label = document.createElement('span');
     label.className = 'st-uas-export-selected-label';
-    label.textContent = '已选角色';
+    label.textContent = '当前角色';
     const name = document.createElement('span');
     name.className = 'st-uas-export-selected-name';
     name.textContent = character?.name || character?.avatar || '角色';
@@ -3173,13 +3192,18 @@ function renderExportPanel(ctx, state) {
     }
 
     const chatArea = document.getElementById('st-uas-export-chat-area');
+    const listView = document.getElementById('st-uas-export-list-view');
     if (!chatArea) {
         return;
     }
     const selectedCharacter = exportSelectedAvatar
         ? characters.find(character => character?.avatar === exportSelectedAvatar)
         : null;
-    if (!selectedCharacter) {
+    const showChatView = !!(selectedCharacter && exportView === 'chats');
+    if (listView) {
+        listView.hidden = showChatView;
+    }
+    if (!showChatView || !selectedCharacter) {
         chatArea.hidden = true;
         return;
     }
@@ -3441,6 +3465,7 @@ async function switchCharacterTo(avatar) {
         summary.push(`预设：${presetResult.presetName}`);
     }
     toast('success', summary.join('，'));
+    pendingCharacterScrollAvatar = avatar;
     refreshUI();
 }
 
@@ -3564,21 +3589,28 @@ function ensurePanel() {
                     </div>
                 </div>
                 <div class="st-uas-tab-panel" data-tab-panel="reserve" hidden>
-                    <div class="st-uas-char-toolbar">
-                        <button type="button" class="st-uas-btn st-uas-btn-primary" id="st-uas-export-read-characters">
-                            <i class="fa-solid fa-address-book" aria-hidden="true"></i><span>读取角色</span>
-                        </button>
-                        <span class="st-uas-char-status" id="st-uas-export-status">点击读取本地角色</span>
-                    </div>
-                    <div class="st-uas-field-note st-uas-export-note">选择角色后读取其本地聊天记录，可多选导出为美化 HTML；导出文件会区分用户与角色对话，消息中的前端代码会以隔离预览呈现，全程不调用 AI 接口。</div>
-                    <div class="st-uas-export-char-list" id="st-uas-export-char-list" hidden></div>
-                    <div class="st-uas-empty st-uas-export-empty" id="st-uas-export-empty">
-                        <i class="fa-solid fa-comments" aria-hidden="true"></i>
-                        <div id="st-uas-export-empty-title">尚未读取角色</div>
-                        <small id="st-uas-export-empty-desc">点击上方「读取角色」显示本地角色列表。</small>
+                    <div class="st-uas-export-list-view" id="st-uas-export-list-view">
+                        <div class="st-uas-char-toolbar">
+                            <button type="button" class="st-uas-btn st-uas-btn-primary" id="st-uas-export-read-characters">
+                                <i class="fa-solid fa-address-book" aria-hidden="true"></i><span>读取角色</span>
+                            </button>
+                            <span class="st-uas-char-status" id="st-uas-export-status">点击读取本地角色</span>
+                        </div>
+                        <div class="st-uas-field-note st-uas-export-note">选择角色后读取其本地聊天记录，可多选导出为美化 HTML；导出文件会区分用户与角色对话，消息中的前端代码会以隔离预览呈现，全程不调用 AI 接口。</div>
+                        <div class="st-uas-export-char-list" id="st-uas-export-char-list" hidden></div>
+                        <div class="st-uas-empty st-uas-export-empty" id="st-uas-export-empty">
+                            <i class="fa-solid fa-comments" aria-hidden="true"></i>
+                            <div id="st-uas-export-empty-title">尚未读取角色</div>
+                            <small id="st-uas-export-empty-desc">点击上方「读取角色」显示本地角色列表。</small>
+                        </div>
                     </div>
                     <div class="st-uas-export-chat-area" id="st-uas-export-chat-area" hidden>
-                        <div class="st-uas-export-selected-char" id="st-uas-export-selected-char"></div>
+                        <div class="st-uas-export-chat-head">
+                            <button type="button" class="st-uas-btn st-uas-btn-small st-uas-export-back-btn" id="st-uas-export-back" title="返回角色列表" aria-label="返回角色列表">
+                                <i class="fa-solid fa-arrow-left" aria-hidden="true"></i><span>返回角色列表</span>
+                            </button>
+                            <div class="st-uas-export-selected-char" id="st-uas-export-selected-char"></div>
+                        </div>
                         <div class="st-uas-export-chat-toolbar">
                             <label class="st-uas-export-select-all">
                                 <input type="checkbox" id="st-uas-export-select-all">
@@ -3628,6 +3660,7 @@ function ensurePanel() {
     const deleteConfirmOk = $id('st-uas-delete-confirm-ok');
     const characterList = $id('st-uas-char-list');
     const exportReadButton = $id('st-uas-export-read-characters');
+    const exportBackButton = $id('st-uas-export-back');
     const exportCharList = $id('st-uas-export-char-list');
     const exportChatList = $id('st-uas-export-chat-list');
     const exportSelectAll = $id('st-uas-export-select-all');
@@ -3737,6 +3770,17 @@ function ensurePanel() {
     characterList?.addEventListener('change', onCharacterListChange);
     exportReadButton?.addEventListener('click', () => {
         readExportCharacters();
+    });
+    exportBackButton?.addEventListener('click', () => {
+        if (exportInProgress) {
+            return;
+        }
+        exportView = 'characters';
+        refreshUI();
+        const scrollBody = document.querySelector('.st-uas-body');
+        if (scrollBody) {
+            scrollBody.scrollTop = exportListScrollTop;
+        }
     });
     exportCharList?.addEventListener('click', event => {
         const target = event.target instanceof Element
@@ -4500,6 +4544,8 @@ function renderCharacterList(ctx, state) {
     const statusEl = document.getElementById('st-uas-char-status');
     const scrollContainer = listEl?.closest?.('.st-uas-body') || null;
     const preservedScrollTop = scrollContainer ? scrollContainer.scrollTop : 0;
+    const requestedScrollAvatar = pendingCharacterScrollAvatar;
+    pendingCharacterScrollAvatar = '';
     const characters = getCharacterList(ctx);
 
     if (selectedDeleteAvatars.size) {
@@ -4590,6 +4636,7 @@ function renderCharacterList(ctx, state) {
         }
     }
 
+    let pendingScrollRow = null;
     for (const character of orderedCharacters) {
         if (!character) {
             continue;
@@ -4817,6 +4864,9 @@ function renderCharacterList(ctx, state) {
         row.appendChild(bindPanel);
         listEl.appendChild(row);
         updateCharacterMetaFold(row, avatar);
+        if (requestedScrollAvatar && avatar === requestedScrollAvatar) {
+            pendingScrollRow = row;
+        }
 
         if (bindPanel.hidden === false && pendingCharacterBindFocus) {
             const focusTarget = pendingCharacterBindFocus === 'preset'
@@ -4833,12 +4883,22 @@ function renderCharacterList(ctx, state) {
         }
     }
     if (scrollContainer) {
-        scrollContainer.scrollTop = preservedScrollTop;
-        requestAnimationFrame(() => {
-            if (scrollContainer.isConnected) {
-                scrollContainer.scrollTop = preservedScrollTop;
+        if (requestedScrollAvatar && pendingScrollRow) {
+            const containerRect = scrollContainer.getBoundingClientRect();
+            const rowRect = pendingScrollRow.getBoundingClientRect();
+            const rowIsVisible = rowRect.top >= containerRect.top && rowRect.bottom <= containerRect.bottom;
+            if (!rowIsVisible) {
+                const targetScrollTop = Math.max(0, scrollContainer.scrollTop + rowRect.top - containerRect.top - 10);
+                scrollContainer.scrollTop = targetScrollTop;
             }
-        });
+        } else {
+            scrollContainer.scrollTop = preservedScrollTop;
+            requestAnimationFrame(() => {
+                if (scrollContainer.isConnected) {
+                    scrollContainer.scrollTop = preservedScrollTop;
+                }
+            });
+        }
     }
 }
 

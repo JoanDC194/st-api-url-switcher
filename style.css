@@ -1212,12 +1212,44 @@
     min-width: 0;
 }
 
+.st-uas-export-list-view[hidden],
 .st-uas-export-char-list[hidden],
 .st-uas-export-chat-list[hidden],
 .st-uas-export-chat-area[hidden],
 .st-uas-export-chat-empty[hidden],
 .st-uas-export-empty[hidden] {
     display: none !important;
+}
+
+.st-uas-export-chat-head {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 9px;
+    min-width: 0;
+}
+
+.st-uas-export-back-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex: 0 0 auto;
+    min-height: 30px;
+    padding: 4px 9px;
+    border-color: var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.18));
+    background: rgba(128, 128, 128, 0.1);
+    font-size: 12px;
+}
+
+.st-uas-export-back-btn:hover {
+    border-color: var(--SmartThemeQuoteColor, #e18a24);
+    background: rgba(225, 138, 36, 0.1);
+    background: color-mix(in srgb, var(--SmartThemeQuoteColor, #e18a24) 12%, transparent);
+}
+
+.st-uas-export-back-btn:disabled {
+    opacity: 0.5;
+    cursor: default;
 }
 
 .st-uas-export-char-row {
@@ -1316,6 +1348,13 @@
 .st-uas-export-selected-name {
     font-weight: 700;
     overflow-wrap: anywhere;
+}
+
+.st-uas-export-selected-avatar {
+    width: 32px;
+    height: 32px;
+    border-radius: 10px;
+    font-size: 14px;
 }
 
 .st-uas-export-chat-toolbar {
@@ -1673,6 +1712,11 @@
 
     .st-uas-export-chat-toolbar .st-uas-btn {
         min-height: 38px;
+    }
+
+    .st-uas-export-back-btn {
+        min-height: 38px;
+        padding: 6px 11px;
     }
 
     .st-uas-char-status {
