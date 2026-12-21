@@ -1180,11 +1180,11 @@ function openForm(mode, data = {}) {
         if (hasBoundKey) {
             keyNote.textContent = `当前已绑定 KEY${data.keyHint ? `（…${data.keyHint}）` : ''}；留空保持不变，填写新值可替换。`;
         } else {
-            keyNote.textContent = '留空表示不绑定 KEY；保存后编辑条目时可以拉取并保存模型。';
+            keyNote.textContent = '留空表示不绑定 KEY；需要拉取模型时请填写该地址的 KEY。';
         }
     }
     if (modelField) {
-        modelField.hidden = mode !== 'edit';
+        modelField.hidden = false;
     }
     fillModelSelect(formModels, data.model || '');
     setFormFetching(false);
@@ -1324,7 +1324,10 @@ function setModelNote(text) {
 }
 
 async function onFetchModelsClick() {
-    if (formMode !== 'edit' || !editingId || formModelFetching) {
+    if (formModelFetching || (formMode !== 'add' && formMode !== 'edit')) {
+        return;
+    }
+    if (formMode === 'edit' && !editingId) {
         return;
     }
     const ctx = getContext();
@@ -1354,36 +1357,45 @@ async function onFetchModelsClick() {
     }
 
     const state = getState(ctx);
-    const existing = state.entries.find(item => item.id === editingId);
-    if (!existing) {
+    const existing = formMode === 'edit'
+        ? state.entries.find(item => item.id === editingId)
+        : null;
+    if (formMode === 'edit' && !existing) {
         showFormError('条目不存在，请关闭后重试。');
         return;
     }
 
     const target = getUrlTarget(ctx);
-    const oldField = existing.field || '';
+    const oldField = existing?.field || '';
     const nextField = target.supported ? target.field : oldField;
-    const nextSource = target.supported ? target.source : (existing.source || '');
+    const nextSource = target.supported ? target.source : (existing?.source || '');
     if (!nextField) {
         showFormError('当前 API 类型不支持拉取模型。');
         return;
     }
 
     const keyValue = String(keyInput?.value ?? '').trim();
-    const clearKey = !!clearKeyInput?.checked;
-    const hasBoundCustomSecret = nextField === 'custom_url'
+    const clearKey = !!clearKeyInput?.checked && formMode === 'edit';
+    const hasBoundCustomSecret = formMode === 'edit'
+        && nextField === 'custom_url'
         && !clearKey
-        && !!existing.secretId
+        && !!existing?.secretId
         && (!existing.field || existing.field === 'custom_url');
     if (nextField === 'custom_url' && !keyValue && !hasBoundCustomSecret) {
         setModelNote('未绑定 KEY 时不会使用酒馆当前生效的 KEY。');
-        showFormError('该条目未绑定 KEY，请先在 API Key 栏填写该地址的 KEY 再拉取模型。');
+        showFormError(formMode === 'add'
+            ? '请先在 API Key 栏填写该地址的 KEY 再拉取模型。'
+            : '该条目未绑定 KEY，请先在 API Key 栏填写该地址的 KEY 再拉取模型。');
         return;
     }
-    const name = (nameInput?.value ?? '').trim().slice(0, 40) || existing.name;
+    const name = (nameInput?.value ?? '').trim().slice(0, 40) || existing?.name || hostLabel(url) || '我的地址';
     const requestSeq = ++formFetchSeq;
+    const requestMode = formMode;
     const requestEditingId = editingId;
-    const tempEntry = { ...existing, url, field: nextField, source: nextSource };
+    const selectedBeforeFetch = document.getElementById('st-uas-model-select')?.value || '';
+    const tempEntry = existing
+        ? { ...existing, url, field: nextField, source: nextSource }
+        : { id: 'draft', name, url, field: nextField, source: nextSource };
     let tempSecretId = null;
 
     setFormFetching(true);
@@ -1415,30 +1427,35 @@ async function onFetchModelsClick() {
         }
 
         const models = await fetchModelsForEntry(ctx, tempEntry);
-        if (requestSeq !== formFetchSeq || formMode !== 'edit' || editingId !== requestEditingId) {
+        if (requestSeq !== formFetchSeq || formMode !== requestMode || editingId !== requestEditingId) {
             return;
         }
         formModels = models.slice();
-        fillModelSelect(formModels, existing.model || '');
+        fillModelSelect(formModels, selectedBeforeFetch || existing?.model || '');
         const chosenModel = document.getElementById('st-uas-model-select')?.value || formModels[0] || '';
-        const sameTarget = normalizeUrl(existing.url) === url && nextField === (existing.field || nextField);
-        if (sameTarget) {
-            const latestState = getState(ctx);
-            const latestEntry = latestState.entries.find(item => item.id === existing.id);
-            if (latestEntry) {
-                latestEntry.models = formModels.slice();
-                latestEntry.model = chosenModel;
-                saveState(ctx);
-                refreshUI();
-            }
-            setModelNote(`已拉取并保存 ${models.length} 个模型；可在下拉框切换后点「保存修改」。`);
+        if (requestMode === 'add') {
+            setModelNote(`已拉取 ${models.length} 个模型；可在下拉框选择，点击「保存」后会保存到该条目。`);
+            toast('success', `已拉取 ${models.length} 个模型`);
         } else {
-            setModelNote(`已拉取 ${models.length} 个模型；点击「保存修改」后会保存到该条目。`);
+            const sameTarget = normalizeUrl(existing.url) === url && nextField === (existing.field || nextField);
+            if (sameTarget) {
+                const latestState = getState(ctx);
+                const latestEntry = latestState.entries.find(item => item.id === existing.id);
+                if (latestEntry) {
+                    latestEntry.models = formModels.slice();
+                    latestEntry.model = chosenModel;
+                    saveState(ctx);
+                    refreshUI();
+                }
+                setModelNote(`已拉取并保存 ${models.length} 个模型；可在下拉框切换后点「保存修改」。`);
+            } else {
+                setModelNote(`已拉取 ${models.length} 个模型；点击「保存修改」后会保存到该条目。`);
+            }
+            toast('success', `已拉取 ${models.length} 个模型${sameTarget ? '并保存' : ''}`);
         }
-        toast('success', `已拉取 ${models.length} 个模型${sameTarget ? '并保存' : ''}`);
     } catch (error) {
         console.warn(`[${MODULE_NAME}] 拉取模型失败`, error);
-        if (requestSeq === formFetchSeq && formMode === 'edit' && editingId === requestEditingId) {
+        if (requestSeq === formFetchSeq && formMode === requestMode && editingId === requestEditingId) {
             setModelNote('拉取失败，请检查地址、KEY 或 API 类型后重试。');
             showFormError(`拉取模型失败：${error?.message || '请检查地址或 KEY'}`);
         }
@@ -1446,7 +1463,7 @@ async function onFetchModelsClick() {
         if (tempSecretId) {
             await deleteCustomSecret(ctx, tempSecretId);
         }
-        if (requestSeq === formFetchSeq && formMode === 'edit' && editingId === requestEditingId) {
+        if (requestSeq === formFetchSeq && formMode === requestMode && editingId === requestEditingId) {
             setFormFetching(false);
         }
     }
@@ -1576,19 +1593,17 @@ async function onSubmitForm(event) {
             }
         }
 
-        if (existing && formMode === 'edit') {
-            const modelSelect = document.getElementById('st-uas-model-select');
-            const chosenModel = String(modelSelect?.value ?? '').trim();
-            if (Array.isArray(formModels) && formModels.length) {
-                entry.models = formModels.slice();
-                entry.model = chosenModel && entry.models.includes(chosenModel)
-                    ? chosenModel
-                    : entry.models[0];
-            } else if (Array.isArray(entry.models) && entry.models.length) {
-                entry.model = chosenModel && entry.models.includes(chosenModel)
-                    ? chosenModel
-                    : (getEntryModelName(entry) || entry.models[0]);
-            }
+        const modelSelect = document.getElementById('st-uas-model-select');
+        const chosenModel = String(modelSelect?.value ?? '').trim();
+        if (Array.isArray(formModels) && formModels.length) {
+            entry.models = formModels.slice();
+            entry.model = chosenModel && entry.models.includes(chosenModel)
+                ? chosenModel
+                : entry.models[0];
+        } else if (existing && Array.isArray(entry.models) && entry.models.length) {
+            entry.model = chosenModel && entry.models.includes(chosenModel)
+                ? chosenModel
+                : (getEntryModelName(entry) || entry.models[0]);
         }
         if (!getEntryModelName(entry) && willBeCurrent && target.supported) {
             const currentModel = getCurrentModelForTarget(ctx, target);
