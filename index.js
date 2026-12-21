@@ -3484,8 +3484,8 @@ function ensurePanel() {
             <div class="st-uas-grabber" aria-hidden="true"></div>
             <div class="st-uas-header">
                 <div class="st-uas-heading">
-                    <div class="st-uas-title" id="st-uas-title">API 地址切换</div>
-                    <div class="st-uas-subtitle">API 地址与角色模板快捷切换，不修改角色卡文件</div>
+                    <div class="st-uas-title" id="st-uas-title">便捷格</div>
+                    <div class="st-uas-subtitle">API、角色模板与聊天记录，一站快捷切换与导出。</div>
                 </div>
                 <button type="button" class="st-uas-icon-btn st-uas-close" id="st-uas-close" aria-label="关闭" title="关闭">
                     <i class="fa-solid fa-xmark" aria-hidden="true"></i>
@@ -5324,7 +5324,7 @@ function tryInsertWandItem() {
 
     const label = document.createElement('span');
     label.className = 'st-uas-wand-label';
-    label.textContent = '快捷格';
+    label.textContent = '便捷格';
 
     item.append(icon, label);
     item.addEventListener('click', () => openPanel());
