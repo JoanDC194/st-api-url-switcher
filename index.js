@@ -880,6 +880,55 @@ function syncActiveFromCurrentUrl(save = false) {
 
 /* ---------------------------- 面板与交互 ---------------------------- */
 
+function parseCssColor(value) {
+    if (!value) {
+        return null;
+    }
+    const probe = document.createElement('span');
+    probe.style.display = 'none';
+    probe.style.color = value;
+    if (!probe.style.color) {
+        return null;
+    }
+    document.body.appendChild(probe);
+    let resolved = '';
+    try {
+        resolved = getComputedStyle(probe).color;
+    } finally {
+        probe.remove();
+    }
+    const match = resolved.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+%?))?\s*\)/i);
+    if (!match) {
+        return null;
+    }
+    let alpha = 1;
+    if (match[4] !== undefined) {
+        alpha = match[4].endsWith('%') ? parseFloat(match[4]) / 100 : parseFloat(match[4]);
+    }
+    return { r: parseFloat(match[1]), g: parseFloat(match[2]), b: parseFloat(match[3]), a: alpha };
+}
+
+// 酒馆的 --SmartThemeBlurTintColor 是配合背景模糊使用的半透明底色；
+// 面板没有背景模糊，浅色主题下会直接透底，这里把它合成为不透明底色
+function applyPanelTheme(panel) {
+    if (!panel) {
+        return;
+    }
+    const styles = getComputedStyle(panel);
+    const tint = parseCssColor(styles.getPropertyValue('--SmartThemeBlurTintColor').trim());
+    if (!tint) {
+        panel.style.removeProperty('--st-uas-panel-bg');
+        return;
+    }
+    const text = parseCssColor(styles.getPropertyValue('--SmartThemeBodyColor').trim());
+    const luminance = color => (color.r * 0.2126 + color.g * 0.7152 + color.b * 0.0722) / 255;
+    const isLightTheme = text ? luminance(text) < 0.5 : luminance(tint) > 0.5;
+    const base = isLightTheme ? [255, 255, 255] : [27, 27, 27];
+    const alpha = Math.min(1, Math.max(0, tint.a));
+    const blend = (channel, index) => Math.round(channel * alpha + base[index] * (1 - alpha));
+    panel.style.setProperty('--st-uas-panel-bg', `rgb(${blend(tint.r, 0)}, ${blend(tint.g, 1)}, ${blend(tint.b, 2)})`);
+}
+
 function ensurePanel() {
     let overlay = document.getElementById(OVERLAY_ID);
     if (overlay) {
@@ -1065,8 +1114,9 @@ function openPanel() {
     document.body.style.overflow = 'hidden';
     overlay.hidden = false;
     requestAnimationFrame(() => overlay.classList.add('is-open'));
-    refreshUI();
     const panel = overlay.querySelector('.st-uas-panel');
+    applyPanelTheme(panel);
+    refreshUI();
     try {
         panel?.focus?.({ preventScroll: true });
     } catch {
