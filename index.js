@@ -43,6 +43,12 @@ let formMode = 'add';
 let editingId = null;
 let bodyOverflowBeforeOpen = '';
 let previousFocus = null;
+let activeTab = 'api';
+let charactersLoaded = false;
+let characterReadInProgress = false;
+let expandedCharacterAvatar = null;
+let pendingCharacterBindFocus = '';
+const originalCharacterWorlds = new Map();
 
 /* ---------------------------- 基础工具 ---------------------------- */
 
@@ -215,6 +221,7 @@ function createDefaultState() {
         entries: [],
         activeId: null,
         restoreOnPresetChange: true,
+        characterBindings: {},
     };
 }
 
@@ -265,6 +272,37 @@ function normalizeEntry(raw) {
     return entry;
 }
 
+function normalizeCharacterBinding(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return null;
+    }
+    const binding = {};
+    if (typeof raw.worldBook === 'string' && raw.worldBook.trim()) {
+        binding.worldBook = raw.worldBook.trim();
+    }
+    if (typeof raw.preset === 'string' && raw.preset.trim()) {
+        binding.preset = raw.preset.trim();
+    }
+    return Object.keys(binding).length ? binding : null;
+}
+
+function normalizeCharacterBindings(raw) {
+    const bindings = {};
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return bindings;
+    }
+    for (const [avatar, value] of Object.entries(raw)) {
+        if (typeof avatar !== 'string' || !avatar.trim()) {
+            continue;
+        }
+        const binding = normalizeCharacterBinding(value);
+        if (binding) {
+            bindings[avatar.trim()] = binding;
+        }
+    }
+    return bindings;
+}
+
 function normalizeStateObject(raw) {
     const state = raw && typeof raw === 'object' ? raw : createDefaultState();
     state.entries = Array.isArray(state.entries) ? state.entries.map(normalizeEntry).filter(Boolean) : [];
@@ -273,6 +311,7 @@ function normalizeStateObject(raw) {
         state.activeId = null;
     }
     state.restoreOnPresetChange = typeof state.restoreOnPresetChange === 'boolean' ? state.restoreOnPresetChange : true;
+    state.characterBindings = normalizeCharacterBindings(state.characterBindings);
     return state;
 }
 
@@ -929,6 +968,318 @@ function applyPanelTheme(panel) {
     panel.style.setProperty('--st-uas-panel-bg', `rgb(${blend(tint.r, 0)}, ${blend(tint.g, 1)}, ${blend(tint.b, 2)})`);
 }
 
+/* ---------------------------- 标签页与角色模板 ---------------------------- */
+
+const PANEL_TABS = ['api', 'characters', 'reserve'];
+
+function setActiveTab(tab) {
+    activeTab = PANEL_TABS.includes(tab) ? tab : 'api';
+    syncTabUI();
+    if (activeTab === 'characters') {
+        const ctx = getContext();
+        if (ctx) {
+            renderCharacterList(ctx, getState(ctx));
+        }
+    }
+}
+
+function syncTabUI() {
+    document.querySelectorAll('.st-uas-tab').forEach(button => {
+        const isActive = button.dataset.tab === activeTab;
+        button.classList.toggle('is-active', isActive);
+        button.setAttribute('aria-selected', isActive ? 'true' : 'false');
+        button.tabIndex = isActive ? 0 : -1;
+    });
+    document.querySelectorAll('.st-uas-tab-panel').forEach(panel => {
+        panel.hidden = panel.dataset.tabPanel !== activeTab;
+    });
+}
+
+function getWorldBookNames() {
+    const names = [];
+    document.querySelectorAll('#world_info option').forEach(option => {
+        const text = String(option.textContent || '').trim();
+        if (text && !names.includes(text)) {
+            names.push(text);
+        }
+    });
+    return names;
+}
+
+function getPresetNames() {
+    const names = [];
+    document.querySelectorAll('#settings_preset_openai option').forEach(option => {
+        const text = String(option.textContent || '').trim();
+        if (text && !names.includes(text)) {
+            names.push(text);
+        }
+    });
+    return names;
+}
+
+function getCharacterList(ctx = getContext()) {
+    return Array.isArray(ctx?.characters) ? ctx.characters : [];
+}
+
+function findCharacterByAvatar(ctx, avatar) {
+    return getCharacterList(ctx).find(character => character?.avatar === avatar) || null;
+}
+
+function getCurrentCharacterAvatar(ctx = getContext()) {
+    const list = getCharacterList(ctx);
+    if (!list.length || ctx?.characterId === undefined || ctx?.characterId === null || ctx?.characterId === '') {
+        return '';
+    }
+    const byIndex = list[Number(ctx.characterId)];
+    if (byIndex?.avatar) {
+        return byIndex.avatar;
+    }
+    return list.find(character => String(character?.avatar) === String(ctx.characterId))?.avatar || '';
+}
+
+function getCharacterRegexScripts(character) {
+    const scripts = character?.data?.extensions?.regex_scripts;
+    return Array.isArray(scripts) ? scripts.filter(script => script && typeof script === 'object') : [];
+}
+
+function getCharacterCardWorld(character, avatar) {
+    if (avatar && originalCharacterWorlds.has(avatar)) {
+        return originalCharacterWorlds.get(avatar) || '';
+    }
+    return typeof character?.data?.extensions?.world === 'string' ? character.data.extensions.world : '';
+}
+
+function getCharacterBinding(ctx, avatar) {
+    const state = getState(ctx);
+    return avatar ? (state.characterBindings?.[avatar] || {}) : {};
+}
+
+function updateCharacterBinding(ctx, avatar, patch) {
+    if (!avatar) {
+        return {};
+    }
+    const state = getState(ctx);
+    const current = { ...(state.characterBindings?.[avatar] || {}) };
+    for (const key of ['worldBook', 'preset']) {
+        if (!(key in patch)) {
+            continue;
+        }
+        const value = typeof patch[key] === 'string' ? patch[key].trim() : '';
+        if (value) {
+            current[key] = value;
+        } else {
+            delete current[key];
+        }
+    }
+    if (Object.keys(current).length) {
+        state.characterBindings[avatar] = current;
+    } else {
+        delete state.characterBindings[avatar];
+    }
+    saveState(ctx);
+    return current;
+}
+
+// 只切换当前运行期的世界书引用，不调用角色保存接口，不修改角色卡文件
+function applyCharacterWorldBook(ctx, character) {
+    if (!character || typeof character !== 'object') {
+        return { effectiveWorld: '', cardWorld: '', bound: false, overridden: false };
+    }
+    const avatar = character.avatar || '';
+    if (avatar && !originalCharacterWorlds.has(avatar)) {
+        originalCharacterWorlds.set(avatar, typeof character.data?.extensions?.world === 'string' ? character.data.extensions.world : '');
+    }
+    const cardWorld = getCharacterCardWorld(character, avatar);
+    const binding = avatar ? (getState(ctx).characterBindings?.[avatar] || {}) : {};
+    const boundWorld = binding.worldBook || '';
+    const effectiveWorld = boundWorld || cardWorld;
+    if (!character.data || typeof character.data !== 'object') {
+        character.data = {};
+    }
+    if (!character.data.extensions || typeof character.data.extensions !== 'object') {
+        character.data.extensions = {};
+    }
+    if (character.data.extensions.world !== effectiveWorld) {
+        character.data.extensions.world = effectiveWorld;
+    }
+    return {
+        effectiveWorld,
+        cardWorld,
+        bound: !!boundWorld,
+        overridden: !!boundWorld && boundWorld !== cardWorld,
+    };
+}
+
+function applyCharacterRegex(ctx, character) {
+    const scripts = getCharacterRegexScripts(character);
+    if (!scripts.length || !character?.avatar) {
+        return { count: 0, enabled: false };
+    }
+    const ext = ctx?.extensionSettings;
+    if (ext && typeof ext === 'object') {
+        if (!Array.isArray(ext.character_allowed_regex)) {
+            ext.character_allowed_regex = [];
+        }
+        if (!ext.character_allowed_regex.includes(character.avatar)) {
+            ext.character_allowed_regex.push(character.avatar);
+            try {
+                ctx.saveSettingsDebounced?.();
+            } catch (error) {
+                console.warn(`[${MODULE_NAME}] 保存正则授权状态失败`, error);
+            }
+        }
+    }
+    const scopedToggle = document.getElementById('regex_scoped_toggle');
+    if (scopedToggle instanceof HTMLInputElement) {
+        scopedToggle.checked = true;
+    }
+    return { count: scripts.length, enabled: true };
+}
+
+function applyCharacterPreset(ctx, character) {
+    const avatar = character?.avatar || '';
+    const binding = avatar ? (getState(ctx).characterBindings?.[avatar] || {}) : {};
+    const presetName = binding.preset || '';
+    if (!presetName) {
+        return { applied: false, missing: false, presetName: '' };
+    }
+    const select = document.getElementById('settings_preset_openai');
+    if (!(select instanceof HTMLSelectElement)) {
+        return { applied: false, missing: true, presetName };
+    }
+    const option = Array.from(select.options).find(item => String(item.textContent || '').trim() === presetName);
+    if (!option) {
+        return { applied: false, missing: true, presetName };
+    }
+    if (select.value !== option.value) {
+        select.value = option.value;
+        try {
+            select.dispatchEvent(new Event('input', { bubbles: true }));
+        } catch {
+            // 忽略
+        }
+        try {
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+        } catch {
+            // 忽略
+        }
+    }
+    return { applied: true, missing: false, presetName };
+}
+
+async function readLocalCharacters() {
+    if (characterReadInProgress) {
+        return;
+    }
+    const ctx = getContext();
+    if (!ctx) {
+        return;
+    }
+    characterReadInProgress = true;
+    refreshUI();
+    try {
+        let list = getCharacterList(ctx);
+        if (!list.length && typeof ctx.getCharacters === 'function') {
+            try {
+                await ctx.getCharacters();
+            } catch (error) {
+                console.warn(`[${MODULE_NAME}] 重新读取角色卡列表失败`, error);
+            }
+            list = getCharacterList(ctx);
+        }
+        let loadedCount = 0;
+        for (let index = 0; index < list.length; index++) {
+            const character = list[index];
+            if (!character) {
+                continue;
+            }
+            if (character.shallow && typeof ctx.unshallowCharacter === 'function') {
+                try {
+                    await ctx.unshallowCharacter(index);
+                } catch (error) {
+                    console.warn(`[${MODULE_NAME}] 读取角色卡数据失败：${character.name || character.avatar || index}`, error);
+                }
+            }
+            loadedCount++;
+        }
+        charactersLoaded = true;
+        expandedCharacterAvatar = null;
+        pendingCharacterBindFocus = '';
+        toast('success', `已读取 ${loadedCount} 张本地角色卡`);
+    } finally {
+        characterReadInProgress = false;
+        refreshUI();
+    }
+}
+
+async function switchCharacterTo(avatar) {
+    const ctx = getContext();
+    if (!ctx) {
+        return;
+    }
+    const list = getCharacterList(ctx);
+    const index = list.findIndex(character => character?.avatar === avatar);
+    if (index < 0) {
+        toast('warning', '找不到该角色卡，请重新点击「读取角色卡」');
+        return;
+    }
+    if (typeof ctx.selectCharacterById !== 'function') {
+        toast('error', '当前酒馆版本不支持切换角色');
+        return;
+    }
+    try {
+        await ctx.selectCharacterById(index, { switchMenu: false });
+    } catch (error) {
+        console.warn(`[${MODULE_NAME}] 切换角色失败`, error);
+        toast('error', `切换角色失败：${error?.message || '未知错误'}`);
+        return;
+    }
+    const afterCtx = getContext() || ctx;
+    if (getCurrentCharacterAvatar(afterCtx) !== avatar) {
+        toast('warning', '角色切换未完成，请等待酒馆保存当前聊天后重试');
+        return;
+    }
+
+    let latestList = getCharacterList(afterCtx);
+    let latestIndex = latestList.findIndex(character => character?.avatar === avatar);
+    if (latestIndex < 0) {
+        latestIndex = index;
+    }
+    let character = latestList[latestIndex] || list[index];
+    if (character?.shallow && typeof afterCtx.unshallowCharacter === 'function') {
+        try {
+            await afterCtx.unshallowCharacter(latestIndex);
+        } catch (error) {
+            console.warn(`[${MODULE_NAME}] 补全当前角色卡数据失败`, error);
+        }
+        latestList = getCharacterList(afterCtx);
+        character = latestList[latestIndex] || character;
+    }
+    if (!character) {
+        return;
+    }
+
+    const worldResult = applyCharacterWorldBook(afterCtx, character);
+    const regexResult = applyCharacterRegex(afterCtx, character);
+    const presetResult = applyCharacterPreset(afterCtx, character);
+
+    if (presetResult.missing) {
+        toast('warning', `预设「${presetResult.presetName}」不存在，未切换预设`);
+    }
+    const summary = [`已切换到「${character.name || avatar}」`];
+    if (worldResult.effectiveWorld) {
+        summary.push(`世界书：${worldResult.effectiveWorld}`);
+    }
+    if (regexResult.count) {
+        summary.push(`正则 ${regexResult.count} 条自动启用`);
+    }
+    if (presetResult.applied) {
+        summary.push(`预设：${presetResult.presetName}`);
+    }
+    toast('success', summary.join('，'));
+    refreshUI();
+}
+
 function ensurePanel() {
     let overlay = document.getElementById(OVERLAY_ID);
     if (overlay) {
@@ -945,13 +1296,19 @@ function ensurePanel() {
             <div class="st-uas-header">
                 <div class="st-uas-heading">
                     <div class="st-uas-title" id="st-uas-title">API 地址切换</div>
-                    <div class="st-uas-subtitle">只切换主聊天接口地址和绑定的 KEY，不会切换当前预设</div>
+                    <div class="st-uas-subtitle">API 地址与角色模板快捷切换，不修改角色卡文件</div>
                 </div>
                 <button type="button" class="st-uas-icon-btn st-uas-close" id="st-uas-close" aria-label="关闭" title="关闭">
                     <i class="fa-solid fa-xmark" aria-hidden="true"></i>
                 </button>
             </div>
+            <div class="st-uas-tabs" role="tablist" aria-label="功能切换">
+                <button type="button" class="st-uas-tab is-active" data-tab="api" role="tab" aria-selected="true">API切换</button>
+                <button type="button" class="st-uas-tab" data-tab="characters" role="tab" aria-selected="false">角色切换</button>
+                <button type="button" class="st-uas-tab" data-tab="reserve" role="tab" aria-selected="false">预留</button>
+            </div>
             <div class="st-uas-body">
+                <div class="st-uas-tab-panel" data-tab-panel="api">
                 <div class="st-uas-current">
                     <div class="st-uas-info-row">
                         <span class="st-uas-info-label">当前 API</span>
@@ -992,7 +1349,7 @@ function ensurePanel() {
                     <div class="st-uas-field">
                         <label class="st-uas-field-label" for="st-uas-key-input">API Key（可选，绑定到该地址）</label>
                         <input type="password" id="st-uas-key-input" class="st-uas-input" autocomplete="new-password" autocapitalize="off" spellcheck="false" placeholder="留空表示不新增绑定">
-                        <div class="st-uas-field-note" id="st-uas-key-note">留空表示不绑定 KEY；编辑条目时可以拉取并保存模型。</div>
+                        <div class="st-uas-field-note" id="st-uas-key-note">留空表示不绑定 KEY；需要拉取模型时请填写该地址的 KEY。</div>
                         <label class="st-uas-clear-key" id="st-uas-clear-key-row" hidden>
                             <input type="checkbox" id="st-uas-clear-key">
                             <span>清除已绑定的 KEY</span>
@@ -1022,6 +1379,29 @@ function ensurePanel() {
                     <div>还没有保存的地址</div>
                     <small>点「保存当前地址」把现在的接口地址收藏起来，之后就能一键切换。</small>
                 </div>
+                </div>
+                <div class="st-uas-tab-panel" data-tab-panel="characters" hidden>
+                    <div class="st-uas-char-toolbar">
+                        <button type="button" class="st-uas-btn st-uas-btn-primary" id="st-uas-read-characters">
+                            <i class="fa-solid fa-address-book" aria-hidden="true"></i><span>读取角色卡</span>
+                        </button>
+                        <span class="st-uas-char-status" id="st-uas-char-status">点击读取本地角色卡</span>
+                    </div>
+                    <div class="st-uas-field-note st-uas-char-note">读取后自动匹配角色卡默认世界书与角色卡正则；可点「绑定世界书栏目 / 绑定预设」设置切换模板，不会修改角色卡。</div>
+                    <div class="st-uas-char-list" id="st-uas-char-list" hidden></div>
+                    <div class="st-uas-empty st-uas-char-empty" id="st-uas-char-empty">
+                        <i class="fa-solid fa-user-group" aria-hidden="true"></i>
+                        <div id="st-uas-char-empty-title">尚未读取角色卡</div>
+                        <small id="st-uas-char-empty-desc">点击上方「读取角色卡」读取本地角色卡列表。</small>
+                    </div>
+                </div>
+                <div class="st-uas-tab-panel" data-tab-panel="reserve" hidden>
+                    <div class="st-uas-reserve">
+                        <i class="fa-regular fa-clock" aria-hidden="true"></i>
+                        <div>第三板块暂未开放</div>
+                        <small>后续功能敬请期待。</small>
+                    </div>
+                </div>
             </div>
         </div>
     `;
@@ -1036,6 +1416,8 @@ function ensurePanel() {
     const formCancel = $id('st-uas-form-cancel');
     const fetchModelsButton = $id('st-uas-fetch-models');
     const list = $id('st-uas-list');
+    const readCharactersButton = $id('st-uas-read-characters');
+    const characterList = $id('st-uas-char-list');
 
     overlay.addEventListener('click', event => {
         if (event.target === overlay) {
@@ -1092,6 +1474,14 @@ function ensurePanel() {
     formCancel?.addEventListener('click', closeForm);
     fetchModelsButton?.addEventListener('click', onFetchModelsClick);
     list?.addEventListener('click', onListClick);
+    overlay.querySelectorAll('.st-uas-tab').forEach(button => {
+        button.addEventListener('click', () => setActiveTab(button.dataset.tab));
+    });
+    readCharactersButton?.addEventListener('click', () => {
+        readLocalCharacters();
+    });
+    characterList?.addEventListener('click', onCharacterListClick);
+    characterList?.addEventListener('change', onCharacterListChange);
 
     return overlay;
 }
@@ -1750,6 +2140,322 @@ function confirmDelete(id) {
     toast('success', `已删除「${entry.name}」`);
 }
 
+function renderCharacterList(ctx, state) {
+    const listEl = document.getElementById('st-uas-char-list');
+    const emptyEl = document.getElementById('st-uas-char-empty');
+    const emptyTitle = document.getElementById('st-uas-char-empty-title');
+    const emptyDesc = document.getElementById('st-uas-char-empty-desc');
+    const readButton = document.getElementById('st-uas-read-characters');
+    const statusEl = document.getElementById('st-uas-char-status');
+    const characters = getCharacterList(ctx);
+
+    if (readButton) {
+        readButton.disabled = characterReadInProgress;
+        const label = readButton.querySelector('span') || readButton;
+        label.textContent = characterReadInProgress ? '读取中…' : '读取角色卡';
+    }
+    if (statusEl) {
+        statusEl.textContent = characterReadInProgress
+            ? '正在读取本地角色卡…'
+            : (charactersLoaded ? `已读取 ${characters.length} 张角色卡` : '点击读取本地角色卡');
+    }
+    if (!listEl || !emptyEl) {
+        return;
+    }
+
+    listEl.textContent = '';
+    if (!charactersLoaded) {
+        listEl.hidden = true;
+        emptyEl.hidden = false;
+        if (emptyTitle) {
+            emptyTitle.textContent = '尚未读取角色卡';
+        }
+        if (emptyDesc) {
+            emptyDesc.textContent = '点击上方「读取角色卡」读取本地角色卡列表。';
+        }
+        return;
+    }
+
+    if (!characters.length) {
+        listEl.hidden = true;
+        emptyEl.hidden = false;
+        if (emptyTitle) {
+            emptyTitle.textContent = '本地没有角色卡';
+        }
+        if (emptyDesc) {
+            emptyDesc.textContent = '请先在酒馆里创建或导入角色卡，再点击上方按钮重新读取。';
+        }
+        return;
+    }
+
+    if (expandedCharacterAvatar && !characters.some(character => character?.avatar === expandedCharacterAvatar)) {
+        expandedCharacterAvatar = null;
+    }
+
+    emptyEl.hidden = true;
+    listEl.hidden = false;
+
+    const currentAvatar = getCurrentCharacterAvatar(ctx);
+    const worldNames = getWorldBookNames();
+    const presetNames = getPresetNames();
+
+    for (const character of characters) {
+        if (!character) {
+            continue;
+        }
+        const avatar = character.avatar || '';
+        const name = character.name || avatar || '未命名角色';
+        const binding = avatar ? (state.characterBindings?.[avatar] || {}) : {};
+        const isCurrent = !!currentAvatar && avatar === currentAvatar;
+        const cardWorld = getCharacterCardWorld(character, avatar);
+        const regexScripts = getCharacterRegexScripts(character);
+
+        const row = document.createElement('article');
+        row.className = `st-uas-char-item${isCurrent ? ' is-active' : ''}`;
+        row.dataset.avatar = avatar;
+
+        const top = document.createElement('div');
+        top.className = 'st-uas-char-top';
+
+        const avatarBox = document.createElement('div');
+        avatarBox.className = 'st-uas-char-avatar';
+        const initial = document.createElement('span');
+        initial.textContent = name.trim().slice(0, 1) || '?';
+        avatarBox.appendChild(initial);
+        let thumbnailUrl = '';
+        try {
+            thumbnailUrl = typeof ctx?.getThumbnailUrl === 'function' ? ctx.getThumbnailUrl('avatar', avatar) : '';
+        } catch {
+            thumbnailUrl = '';
+        }
+        if (thumbnailUrl) {
+            const image = document.createElement('img');
+            image.alt = '';
+            image.loading = 'lazy';
+            image.src = thumbnailUrl;
+            image.addEventListener('error', () => image.remove());
+            avatarBox.appendChild(image);
+        }
+
+        const mainButton = document.createElement('button');
+        mainButton.type = 'button';
+        mainButton.className = 'st-uas-char-main';
+        mainButton.dataset.action = 'switch-character';
+        mainButton.title = '点击切换到该角色，并应用绑定模板';
+
+        const nameLine = document.createElement('span');
+        nameLine.className = 'st-uas-char-name-line';
+        const nameText = document.createElement('span');
+        nameText.className = 'st-uas-char-name';
+        nameText.textContent = name;
+        nameLine.appendChild(nameText);
+        if (isCurrent) {
+            const badge = document.createElement('span');
+            badge.className = 'st-uas-badge';
+            badge.textContent = '当前';
+            nameLine.appendChild(badge);
+        }
+
+        const worldText = binding.worldBook
+            ? `世界书：${binding.worldBook}（模板绑定）`
+            : (cardWorld ? `世界书：${cardWorld}（角色卡默认）` : '世界书：无');
+        const regexText = regexScripts.length ? `正则：自动读取 ${regexScripts.length} 条` : '正则：无';
+        const presetText = binding.preset ? `预设：${binding.preset}（模板绑定）` : '预设：跟随当前';
+
+        const metaLine = document.createElement('span');
+        metaLine.className = 'st-uas-char-meta';
+        metaLine.textContent = `${worldText} · ${regexText} · ${presetText}`;
+        metaLine.title = metaLine.textContent;
+
+        mainButton.append(nameLine, metaLine);
+        top.append(avatarBox, mainButton);
+        row.appendChild(top);
+
+        const actions = document.createElement('div');
+        actions.className = 'st-uas-char-actions';
+        const bindWorldButton = document.createElement('button');
+        bindWorldButton.type = 'button';
+        bindWorldButton.className = 'st-uas-btn st-uas-btn-small';
+        bindWorldButton.dataset.action = 'toggle-char-bind';
+        bindWorldButton.dataset.focus = 'world';
+        bindWorldButton.textContent = '绑定世界书栏目';
+        const bindPresetButton = document.createElement('button');
+        bindPresetButton.type = 'button';
+        bindPresetButton.className = 'st-uas-btn st-uas-btn-small';
+        bindPresetButton.dataset.action = 'toggle-char-bind';
+        bindPresetButton.dataset.focus = 'preset';
+        bindPresetButton.textContent = '绑定预设';
+        actions.append(bindWorldButton, bindPresetButton);
+        row.appendChild(actions);
+
+        const bindPanel = document.createElement('div');
+        bindPanel.className = 'st-uas-char-bind';
+        bindPanel.hidden = expandedCharacterAvatar !== avatar;
+
+        const worldField = document.createElement('label');
+        worldField.className = 'st-uas-field';
+        const worldLabel = document.createElement('span');
+        worldLabel.className = 'st-uas-field-label';
+        worldLabel.textContent = '世界书';
+        const worldSelect = document.createElement('select');
+        worldSelect.className = 'st-uas-input st-uas-select';
+        worldSelect.dataset.role = 'char-world-select';
+        const autoWorldOption = document.createElement('option');
+        autoWorldOption.value = '';
+        autoWorldOption.textContent = cardWorld ? `跟随角色卡（${cardWorld}）` : '跟随角色卡（未设置世界书）';
+        worldSelect.appendChild(autoWorldOption);
+        for (const worldName of worldNames) {
+            const option = document.createElement('option');
+            option.value = worldName;
+            option.textContent = worldName;
+            worldSelect.appendChild(option);
+        }
+        if (binding.worldBook && !worldNames.includes(binding.worldBook)) {
+            const option = document.createElement('option');
+            option.value = binding.worldBook;
+            option.textContent = `${binding.worldBook}（当前不存在）`;
+            option.disabled = true;
+            worldSelect.appendChild(option);
+        }
+        worldSelect.value = binding.worldBook || '';
+        worldField.append(worldLabel, worldSelect);
+
+        const presetField = document.createElement('label');
+        presetField.className = 'st-uas-field';
+        const presetLabel = document.createElement('span');
+        presetLabel.className = 'st-uas-field-label';
+        presetLabel.textContent = '预设';
+        const presetSelect = document.createElement('select');
+        presetSelect.className = 'st-uas-input st-uas-select';
+        presetSelect.dataset.role = 'char-preset-select';
+        const autoPresetOption = document.createElement('option');
+        autoPresetOption.value = '';
+        autoPresetOption.textContent = '不绑定（保持当前预设）';
+        presetSelect.appendChild(autoPresetOption);
+        for (const presetName of presetNames) {
+            const option = document.createElement('option');
+            option.value = presetName;
+            option.textContent = presetName;
+            presetSelect.appendChild(option);
+        }
+        if (binding.preset && !presetNames.includes(binding.preset)) {
+            const option = document.createElement('option');
+            option.value = binding.preset;
+            option.textContent = `${binding.preset}（当前不存在）`;
+            option.disabled = true;
+            presetSelect.appendChild(option);
+        }
+        presetSelect.value = binding.preset || '';
+        presetField.append(presetLabel, presetSelect);
+
+        const bindNote = document.createElement('div');
+        bindNote.className = 'st-uas-field-note st-uas-char-bind-note';
+        bindNote.textContent = '只作为快速切换模板，不会把世界书或预设写进角色卡。';
+
+        bindPanel.append(worldField, presetField, bindNote);
+        row.appendChild(bindPanel);
+        listEl.appendChild(row);
+
+        if (bindPanel.hidden === false && pendingCharacterBindFocus) {
+            const focusSelect = pendingCharacterBindFocus === 'preset' ? presetSelect : worldSelect;
+            pendingCharacterBindFocus = '';
+            requestAnimationFrame(() => {
+                try {
+                    focusSelect.focus({ preventScroll: true });
+                } catch {
+                    // 忽略
+                }
+            });
+        }
+    }
+}
+
+async function onCharacterListClick(event) {
+    const actionButton = event.target instanceof Element ? event.target.closest('[data-action]') : null;
+    if (!actionButton) {
+        return;
+    }
+    const row = actionButton.closest('.st-uas-char-item');
+    const avatar = row?.dataset.avatar;
+    if (!avatar) {
+        return;
+    }
+    const action = actionButton.dataset.action;
+    if (action === 'switch-character') {
+        event.preventDefault();
+        await switchCharacterTo(avatar);
+        return;
+    }
+    if (action === 'toggle-char-bind') {
+        event.preventDefault();
+        const panel = row.querySelector('.st-uas-char-bind');
+        const isOpen = expandedCharacterAvatar === avatar && panel && !panel.hidden;
+        if (isOpen) {
+            expandedCharacterAvatar = null;
+            pendingCharacterBindFocus = '';
+        } else {
+            expandedCharacterAvatar = avatar;
+            pendingCharacterBindFocus = actionButton.dataset.focus || 'world';
+        }
+        const ctx = getContext();
+        if (ctx) {
+            renderCharacterList(ctx, getState(ctx));
+        }
+    }
+}
+
+function onCharacterListChange(event) {
+    const select = event.target;
+    if (!(select instanceof HTMLSelectElement)) {
+        return;
+    }
+    const row = select.closest('.st-uas-char-item');
+    const avatar = row?.dataset.avatar;
+    if (!avatar) {
+        return;
+    }
+    const ctx = getContext();
+    if (!ctx) {
+        return;
+    }
+    const character = findCharacterByAvatar(ctx, avatar);
+    const name = character?.name || avatar;
+    const isCurrent = getCurrentCharacterAvatar(ctx) === avatar;
+
+    if (select.dataset.role === 'char-world-select') {
+        updateCharacterBinding(ctx, avatar, { worldBook: select.value });
+        if (character && isCurrent) {
+            const result = applyCharacterWorldBook(ctx, character);
+            toast('success', result.bound
+                ? `「${name}」已绑定模板世界书：${result.effectiveWorld}`
+                : `「${name}」已恢复角色卡默认世界书${result.cardWorld ? `：${result.cardWorld}` : ''}`);
+        } else {
+            toast('success', select.value
+                ? `已为「${name}」绑定模板世界书：${select.value}`
+                : `已恢复「${name}」跟随角色卡默认世界书`);
+        }
+        renderCharacterList(ctx, getState(ctx));
+        return;
+    }
+
+    if (select.dataset.role === 'char-preset-select') {
+        updateCharacterBinding(ctx, avatar, { preset: select.value });
+        if (character && isCurrent && select.value) {
+            const result = applyCharacterPreset(ctx, character);
+            if (result.missing) {
+                toast('warning', `预设「${select.value}」不存在，未切换预设`);
+            } else {
+                toast('success', `已为「${name}」切换预设：${result.presetName}`);
+            }
+        } else {
+            toast('success', select.value
+                ? `已为「${name}」绑定预设：${select.value}`
+                : `已取消「${name}」的预设绑定`);
+        }
+        refreshUI();
+    }
+}
+
 /* ---------------------------- 面板渲染 ---------------------------- */
 
 function refreshUI() {
@@ -1813,7 +2519,7 @@ function refreshUI() {
 
     if (presetEl) {
         presetEl.textContent = getPresetName(ctx);
-        presetEl.title = '切换 API 地址时不会改动当前预设';
+        presetEl.title = '切换 API 地址时不会改动当前预设；角色模板可能按绑定切换预设';
     }
 
     if (toggleEl) {
@@ -1821,6 +2527,8 @@ function refreshUI() {
     }
 
     renderList(state, target, mainApi);
+    syncTabUI();
+    renderCharacterList(ctx, state);
 }
 
 function renderList(state, target, mainApi) {
