@@ -3593,7 +3593,7 @@ function ensurePanel() {
                     <span class="st-uas-toggle-text">切换预设后，自动恢复我选中的地址</span>
                 </label>
                 <div class="st-uas-toolbar">
-                    <button type="button" class="st-uas-btn st-uas-btn-primary" id="st-uas-save-current" title="收藏当前地址为一条模板（同一地址可保存多条）">
+                    <button type="button" class="st-uas-btn st-uas-btn-primary" id="st-uas-save-current" title="把当前 API 地址直接新增为一条模板（同一地址可保存多条）">
                         <i class="fa-solid fa-bookmark" aria-hidden="true"></i><span>保存当前地址</span>
                     </button>
                     <button type="button" class="st-uas-btn" id="st-uas-add-new">
@@ -3774,12 +3774,32 @@ function ensurePanel() {
             return;
         }
         const currentUrl = getCurrentUrl(ctx, target);
-        if (!currentUrl) {
-            openForm('add', { url: '', name: '' });
+        const url = normalizeUrl(currentUrl);
+        if (!url) {
+            toast('warning', '当前还没有填写 API 地址，请先在酒馆里填写后再保存');
             return;
         }
-        // 同一地址允许保存多条模板，名称由 openForm 自动生成不重复的默认值
-        openForm('add', { url: currentUrl, name: '' });
+        if (!isValidHttpUrl(url)) {
+            toast('warning', '当前 API 地址格式不正确，需要以 http:// 或 https:// 开头');
+            return;
+        }
+        const state = getState(ctx);
+        const entry = {
+            id: createId(),
+            name: chooseCurrentTemplateName(state.entries),
+            url,
+            field: target.field,
+            source: target.source,
+        };
+        const currentModel = getCurrentModelForTarget(ctx, target);
+        if (currentModel) {
+            entry.model = currentModel;
+        }
+        state.entries.push(entry);
+        state.activeId = entry.id;
+        saveState(ctx);
+        refreshUI();
+        toast('success', `已保存当前地址为「${entry.name}」`);
     });
 
     addNewButton?.addEventListener('click', () => {
@@ -4074,6 +4094,46 @@ function chooseUniqueName(base, entries) {
         }
     }
     return trimmed;
+}
+
+function chooseCurrentTemplateName(entries) {
+    const list = Array.isArray(entries) ? entries : [];
+    const names = new Set(list.map(entry => entry.name));
+    let index = list.length + 1;
+    while (names.has(`当前模版${index}`)) {
+        index++;
+    }
+    return `当前模版${index}`;
+}
+
+function duplicateEntry(id) {
+    const ctx = getContext();
+    if (!ctx) {
+        return;
+    }
+    const state = getState(ctx);
+    const index = state.entries.findIndex(entry => entry.id === id);
+    if (index < 0) {
+        return;
+    }
+    const source = state.entries[index];
+    const names = new Set(state.entries.map(entry => entry.name));
+    let name = `${source.name}副本`;
+    if (names.has(name)) {
+        let suffix = 2;
+        while (names.has(`${source.name}副本${suffix}`)) {
+            suffix++;
+        }
+        name = `${source.name}副本${suffix}`;
+    }
+    const copy = { ...source, id: createId(), name };
+    if (Array.isArray(source.models)) {
+        copy.models = source.models.slice();
+    }
+    state.entries.splice(index + 1, 0, copy);
+    saveState(ctx);
+    refreshUI();
+    toast('success', `已复制为「${copy.name}」`);
 }
 
 function showFormError(message) {
@@ -4505,6 +4565,8 @@ function onListClick(event) {
                 model: entry.model || '',
             });
         }
+    } else if (action === 'copy') {
+        duplicateEntry(id);
     } else if (action === 'delete') {
         armDelete(id);
     } else if (action === 'delete-confirm') {
@@ -5389,6 +5451,17 @@ function renderList(state, target, mainApi) {
             editIcon.setAttribute('aria-hidden', 'true');
             editButton.appendChild(editIcon);
 
+            const copyButton = document.createElement('button');
+            copyButton.type = 'button';
+            copyButton.className = 'st-uas-icon-btn';
+            copyButton.dataset.action = 'copy';
+            copyButton.title = '复制';
+            copyButton.setAttribute('aria-label', `复制 ${entry.name}`);
+            const copyIcon = document.createElement('i');
+            copyIcon.className = 'fa-solid fa-copy';
+            copyIcon.setAttribute('aria-hidden', 'true');
+            copyButton.appendChild(copyIcon);
+
             const deleteButton = document.createElement('button');
             deleteButton.type = 'button';
             deleteButton.className = 'st-uas-icon-btn';
@@ -5400,7 +5473,7 @@ function renderList(state, target, mainApi) {
             deleteIcon.setAttribute('aria-hidden', 'true');
             deleteButton.appendChild(deleteIcon);
 
-            actions.append(editButton, deleteButton);
+            actions.append(editButton, copyButton, deleteButton);
         }
 
         row.append(mainButton, actions);
