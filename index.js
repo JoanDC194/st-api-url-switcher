@@ -71,6 +71,7 @@ let exportChatsError = '';
 let exportChatsRequestSeq = 0;
 const exportSelectedChatIds = new Set();
 let exportInProgress = false;
+let exportTask = '';
 
 /* ---------------------------- 基础工具 ---------------------------- */
 
@@ -951,7 +952,9 @@ function syncActiveFromCurrentUrl(save = false) {
         return;
     }
     const current = getCurrentUrl(ctx, target);
-    const match = current ? state.entries.find(entry => normalizeUrl(entry.url) === current) : null;
+    const matches = current ? state.entries.filter(entry => normalizeUrl(entry.url) === current) : [];
+    const activeMatch = matches.find(entry => entry.id === state.activeId);
+    const match = activeMatch || matches[0] || null;
     const nextId = match ? match.id : null;
     if (state.activeId !== nextId) {
         state.activeId = nextId;
@@ -1413,32 +1416,6 @@ function applyCharacterPreset(ctx, character) {
         }
     }
     return { applied: true, missing: false, presetName };
-}
-
-function restorePresetOptionValue(value) {
-    const select = document.getElementById('settings_preset_openai');
-    if (!(select instanceof HTMLSelectElement) || value === undefined || value === null) {
-        return false;
-    }
-    if (select.value === value) {
-        return true;
-    }
-    const option = Array.from(select.options).find(item => item.value === value);
-    if (!option) {
-        return false;
-    }
-    select.value = option.value;
-    try {
-        select.dispatchEvent(new Event('input', { bubbles: true }));
-    } catch {
-        // 忽略
-    }
-    try {
-        select.dispatchEvent(new Event('change', { bubbles: true }));
-    } catch {
-        // 忽略
-    }
-    return true;
 }
 
 /* ---------------------------- 角色删除 ---------------------------- */
@@ -3038,7 +3015,7 @@ function updateExportChatSelectionUI() {
     const statusEl = document.getElementById('st-uas-export-chat-status');
     if (statusEl) {
         if (exportInProgress) {
-            statusEl.textContent = '正在生成 HTML…';
+            statusEl.textContent = exportTask === 'backup' ? '正在备份聊天记录…' : '正在生成 HTML…';
         } else if (exportChatsLoading) {
             statusEl.textContent = '正在读取聊天记录…';
         } else if (total > 0) {
@@ -3050,7 +3027,12 @@ function updateExportChatSelectionUI() {
     const exportButton = document.getElementById('st-uas-export-chats-btn');
     if (exportButton) {
         exportButton.disabled = exportInProgress || exportChatsLoading || selected === 0;
-        exportButton.textContent = exportInProgress ? '正在导出…' : '导出 HTML';
+        exportButton.textContent = exportInProgress && exportTask === 'html' ? '正在导出…' : '导出 HTML';
+    }
+    const backupButton = document.getElementById('st-uas-backup-chats-btn');
+    if (backupButton) {
+        backupButton.disabled = exportInProgress || exportChatsLoading || selected === 0;
+        backupButton.textContent = exportInProgress && exportTask === 'backup' ? '备份中…' : '备份';
     }
     const readButton = document.getElementById('st-uas-export-read-characters');
     if (readButton) {
@@ -3127,7 +3109,7 @@ function renderExportPanel(ctx, state) {
     }
     if (statusEl) {
         if (exportInProgress) {
-            statusEl.textContent = '正在生成 HTML…';
+            statusEl.textContent = exportTask === 'backup' ? '正在备份聊天记录…' : '正在生成 HTML…';
         } else if (exportReadInProgress) {
             statusEl.textContent = '正在读取本地角色…';
         } else if (exportCharactersLoaded) {
@@ -3300,8 +3282,8 @@ function buildExportFileName(characterName) {
     return `${safeName}-聊天记录-${stamp}.html`;
 }
 
-function downloadHtmlFile(html, fileName) {
-    const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+function downloadFile(content, fileName, mimeType = 'text/plain;charset=utf-8') {
+    const blob = new Blob([content], { type: mimeType });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
@@ -3311,6 +3293,96 @@ function downloadHtmlFile(html, fileName) {
     link.click();
     link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+function buildChatBackupFileName(chat) {
+    const raw = String(chat?.fileName || `${chat?.fileId || 'chat'}.jsonl`).trim() || 'chat.jsonl';
+    return /\.jsonl$/i.test(raw) ? raw : `${raw}.jsonl`;
+}
+
+async function backupSelectedChats() {
+    if (exportInProgress) {
+        return;
+    }
+    const ctx = getContext();
+    if (!ctx) {
+        return;
+    }
+    const character = exportSelectedAvatar ? findCharacterByAvatar(ctx, exportSelectedAvatar) : null;
+    if (!character) {
+        toast('warning', '请先选择要备份聊天记录的角色');
+        return;
+    }
+    const selectedChats = exportChats.filter(chat => exportSelectedChatIds.has(chat.fileId));
+    if (!selectedChats.length) {
+        toast('warning', '请先勾选要备份的聊天记录');
+        return;
+    }
+    exportInProgress = true;
+    exportTask = 'backup';
+    updateExportChatSelectionUI();
+    const statusEl = document.getElementById('st-uas-export-status');
+    if (statusEl) {
+        statusEl.textContent = '正在备份聊天记录…';
+    }
+    const succeeded = [];
+    const failed = [];
+    try {
+        for (const chat of selectedChats) {
+            const fileName = buildChatBackupFileName(chat);
+            try {
+                const response = await fetch('/api/chats/export', {
+                    method: 'POST',
+                    headers: ctx?.getRequestHeaders?.() || { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        is_group: false,
+                        avatar_url: character.avatar,
+                        file: fileName,
+                        exportfilename: fileName,
+                        format: 'jsonl',
+                    }),
+                    cache: 'no-cache',
+                });
+                if (!response?.ok) {
+                    throw new Error(`HTTP ${response?.status || 0}`);
+                }
+                const data = await response.json();
+                if (typeof data?.result !== 'string') {
+                    throw new Error(data?.message || '没有返回备份文件内容');
+                }
+                downloadFile(data.result, fileName, 'application/octet-stream');
+                succeeded.push(fileName);
+                if (selectedChats.length > 1) {
+                    await new Promise(resolve => setTimeout(resolve, 150));
+                }
+            } catch (error) {
+                failed.push({ chat, message: error?.message || '备份失败' });
+            }
+        }
+        if (!succeeded.length) {
+            throw new Error(`所选聊天记录备份失败：${failed.map(item => item.chat.fileId).join('、')}`);
+        }
+        if (failed.length) {
+            toast('warning', `已备份 ${succeeded.length} 段聊天，${failed.length} 段备份失败：${failed.map(item => item.chat.fileId).join('、')}`);
+        } else if (succeeded.length === 1) {
+            toast('success', `已备份聊天记录：${succeeded[0]}`);
+        } else {
+            toast('success', `已备份 ${succeeded.length} 段聊天（酒馆 JSONL 格式）`);
+        }
+    } catch (error) {
+        console.error(`[${MODULE_NAME}] 备份聊天记录失败`, error);
+        toast('error', `备份聊天记录失败：${error?.message || '未知错误'}`);
+    } finally {
+        exportInProgress = false;
+        exportTask = '';
+        updateExportChatSelectionUI();
+        const status = document.getElementById('st-uas-export-status');
+        if (status) {
+            status.textContent = exportCharactersLoaded
+                ? `已读取 ${getCharacterList(ctx).length} 个角色`
+                : '点击读取本地角色';
+        }
+    }
 }
 
 async function exportSelectedChats() {
@@ -3332,6 +3404,7 @@ async function exportSelectedChats() {
         return;
     }
     exportInProgress = true;
+    exportTask = 'html';
     updateExportChatSelectionUI();
     const statusEl = document.getElementById('st-uas-export-status');
     if (statusEl) {
@@ -3372,7 +3445,7 @@ async function exportSelectedChats() {
             tags: getCharacterTags(character, ctx),
         });
         const fileName = buildExportFileName(character.name || '角色');
-        downloadHtmlFile(html, fileName);
+        downloadFile(html, fileName, 'text/html;charset=utf-8');
         if (failed.length) {
             toast('warning', `已导出 ${results.length} 段聊天，${failed.length} 段读取失败：${failed.map(item => item.chat.fileId).join('、')}`);
         } else {
@@ -3383,6 +3456,7 @@ async function exportSelectedChats() {
         toast('error', `导出聊天记录失败：${error?.message || '未知错误'}`);
     } finally {
         exportInProgress = false;
+        exportTask = '';
         updateExportChatSelectionUI();
         const status = document.getElementById('st-uas-export-status');
         if (status) {
@@ -3519,7 +3593,7 @@ function ensurePanel() {
                     <span class="st-uas-toggle-text">切换预设后，自动恢复我选中的地址</span>
                 </label>
                 <div class="st-uas-toolbar">
-                    <button type="button" class="st-uas-btn st-uas-btn-primary" id="st-uas-save-current">
+                    <button type="button" class="st-uas-btn st-uas-btn-primary" id="st-uas-save-current" title="收藏当前地址为一条模板（同一地址可保存多条）">
                         <i class="fa-solid fa-bookmark" aria-hidden="true"></i><span>保存当前地址</span>
                     </button>
                     <button type="button" class="st-uas-btn" id="st-uas-add-new">
@@ -3534,6 +3608,7 @@ function ensurePanel() {
                     <div class="st-uas-field">
                         <label class="st-uas-field-label" for="st-uas-url-input">地址</label>
                         <input type="text" id="st-uas-url-input" class="st-uas-input" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://example.com/v1">
+                        <div class="st-uas-field-note">同一地址可以保存多条模板，用名称区分不同 KEY / 模型组合。</div>
                     </div>
                     <div class="st-uas-field">
                         <label class="st-uas-field-label" for="st-uas-key-input">API Key（可选，绑定到该地址）</label>
@@ -3596,7 +3671,7 @@ function ensurePanel() {
                             </button>
                             <span class="st-uas-char-status" id="st-uas-export-status">点击读取本地角色</span>
                         </div>
-                        <div class="st-uas-field-note st-uas-export-note">选择角色后读取其本地聊天记录，可多选导出为美化 HTML；导出文件会区分用户与角色对话，消息中的前端代码会以隔离预览呈现，全程不调用 AI 接口。</div>
+                        <div class="st-uas-field-note st-uas-export-note">选择角色后读取其本地聊天记录，可多选导出为美化 HTML，或点「备份」按酒馆默认 .jsonl 格式备份；导出文件会区分用户与角色对话，消息中的前端代码会以隔离预览呈现，全程不调用 AI 接口。</div>
                         <div class="st-uas-export-char-list" id="st-uas-export-char-list" hidden></div>
                         <div class="st-uas-empty st-uas-export-empty" id="st-uas-export-empty">
                             <i class="fa-solid fa-comments" aria-hidden="true"></i>
@@ -3617,6 +3692,7 @@ function ensurePanel() {
                                 <span>全选</span>
                             </label>
                             <span class="st-uas-export-chat-status" id="st-uas-export-chat-status">选择要导出的聊天记录</span>
+                            <button type="button" class="st-uas-btn st-uas-btn-small" id="st-uas-backup-chats-btn" disabled title="按酒馆默认 .jsonl 格式备份所选聊天记录">备份</button>
                             <button type="button" class="st-uas-btn st-uas-btn-primary st-uas-btn-small" id="st-uas-export-chats-btn" disabled>导出 HTML</button>
                         </div>
                         <div class="st-uas-export-chat-list" id="st-uas-export-chat-list" hidden></div>
@@ -3664,6 +3740,7 @@ function ensurePanel() {
     const exportCharList = $id('st-uas-export-char-list');
     const exportChatList = $id('st-uas-export-chat-list');
     const exportSelectAll = $id('st-uas-export-select-all');
+    const exportBackupButton = $id('st-uas-backup-chats-btn');
     const exportChatButton = $id('st-uas-export-chats-btn');
 
     overlay.addEventListener('click', event => {
@@ -3701,16 +3778,8 @@ function ensurePanel() {
             openForm('add', { url: '', name: '' });
             return;
         }
-        const state = getState(ctx);
-        const existing = state.entries.find(entry => normalizeUrl(entry.url) === currentUrl);
-        if (existing) {
-            state.activeId = existing.id;
-            saveState(ctx);
-            refreshUI();
-            toast('info', `当前地址已收藏为「${existing.name}」，已设为保持地址`);
-            return;
-        }
-        openForm('add', { url: currentUrl, name: hostLabel(currentUrl) });
+        // 同一地址允许保存多条模板，名称由 openForm 自动生成不重复的默认值
+        openForm('add', { url: currentUrl, name: '' });
     });
 
     addNewButton?.addEventListener('click', () => {
@@ -3823,6 +3892,9 @@ function ensurePanel() {
         }
         updateExportChatSelectionUI();
     });
+    exportBackupButton?.addEventListener('click', () => {
+        backupSelectedChats();
+    });
     exportChatButton?.addEventListener('click', () => {
         exportSelectedChats();
     });
@@ -3869,6 +3941,9 @@ function closePanel() {
     closeDeleteConfirmDialog();
     deleteMode = false;
     selectedDeleteAvatars.clear();
+    expandedCharacterAvatar = null;
+    pendingCharacterBindFocus = '';
+    bindingEditState = null;
     overlay.classList.remove('is-open');
     overlay.hidden = true;
     document.body.style.overflow = bodyOverflowBeforeOpen || '';
@@ -4239,12 +4314,6 @@ async function onSubmitForm(event) {
     if (!isValidHttpUrl(url)) {
         showFormError('地址格式不正确，需要以 http:// 或 https:// 开头。');
         urlInput?.focus();
-        return;
-    }
-
-    const duplicate = state.entries.find(entry => entry.id !== editingId && normalizeUrl(entry.url) === url);
-    if (duplicate) {
-        showFormError(`这个地址已经保存过了（${duplicate.name}）。`);
         return;
     }
 
@@ -4643,7 +4712,10 @@ function renderCharacterList(ctx, state) {
         }
         const avatar = character.avatar || '';
         const name = character.name || avatar || '未命名角色';
-        const binding = avatar ? (state.characterBindings?.[avatar] || {}) : {};
+        const activeBindingEdit = bindingEditState && bindingEditState.avatar === avatar ? bindingEditState : null;
+        const binding = activeBindingEdit
+            ? (activeBindingEdit.draft || {})
+            : (avatar ? (state.characterBindings?.[avatar] || {}) : {});
         const isCurrent = !!currentAvatar && avatar === currentAvatar;
         const regexScripts = getCharacterRegexScripts(character);
         const tags = getCharacterTags(character, ctx);
@@ -4852,13 +4924,21 @@ function renderCharacterList(ctx, state) {
         bindFooter.className = 'st-uas-char-bind-footer';
         const bindNote = document.createElement('div');
         bindNote.className = 'st-uas-field-note st-uas-char-bind-note';
-        bindNote.textContent = '更改默认自动保存；点击「取消」恢复打开面板前的绑定。不会写入角色卡。';
+        bindNote.textContent = getCharacterBindNoteText(!!activeBindingEdit?.dirty);
+        const bindActions = document.createElement('div');
+        bindActions.className = 'st-uas-char-bind-actions';
         const cancelButton = document.createElement('button');
         cancelButton.type = 'button';
         cancelButton.className = 'st-uas-btn st-uas-btn-small st-uas-btn-cancel';
         cancelButton.dataset.action = 'cancel-char-bind';
         cancelButton.textContent = '取消';
-        bindFooter.append(bindNote, cancelButton);
+        const confirmButton = document.createElement('button');
+        confirmButton.type = 'button';
+        confirmButton.className = 'st-uas-btn st-uas-btn-small st-uas-btn-primary';
+        confirmButton.dataset.action = 'confirm-char-bind';
+        confirmButton.textContent = '确定';
+        bindActions.append(cancelButton, confirmButton);
+        bindFooter.append(bindNote, bindActions);
 
         bindPanel.append(worldField, presetField, bindFooter);
         row.appendChild(bindPanel);
@@ -4902,38 +4982,93 @@ function renderCharacterList(ctx, state) {
     }
 }
 
-async function cancelCharacterBindingEdit(avatar) {
+function getCharacterBindNoteText(dirty) {
+    return dirty
+        ? '有未保存的修改，点击「确定」保存并生效；点击「取消」放弃本次修改。不会写入角色卡。'
+        : '修改后点击「确定」保存并生效；点击「取消」放弃本次修改。不会写入角色卡。';
+}
+
+function updateCharacterBindNote(row, dirty) {
+    const note = row?.querySelector('.st-uas-char-bind-note');
+    if (note) {
+        note.textContent = getCharacterBindNoteText(dirty);
+    }
+}
+
+function ensureCharacterBindingEdit(avatar) {
+    if (bindingEditState && bindingEditState.avatar === avatar) {
+        return bindingEditState;
+    }
+    const ctx = getContext();
+    bindingEditState = {
+        avatar,
+        draft: cloneCharacterBinding(ctx ? getCharacterBinding(ctx, avatar) : {}),
+        dirty: false,
+    };
+    return bindingEditState;
+}
+
+function cancelCharacterBindingEdit(avatar) {
+    const edit = bindingEditState && bindingEditState.avatar === avatar ? bindingEditState : null;
+    const dirty = !!edit?.dirty;
+    bindingEditState = null;
+    expandedCharacterAvatar = null;
+    pendingCharacterBindFocus = '';
+    refreshUI();
+    if (dirty) {
+        toast('info', '已取消编辑，未保存本次更改');
+    }
+}
+
+async function confirmCharacterBindingEdit(avatar) {
     const ctx = getContext();
     if (!ctx) {
         return;
     }
     const edit = bindingEditState && bindingEditState.avatar === avatar ? bindingEditState : null;
-    if (edit) {
-        const state = getState(ctx);
-        const snapshot = cloneCharacterBinding(edit.binding);
-        if (Object.keys(snapshot).length) {
-            state.characterBindings[avatar] = snapshot;
-        } else {
-            delete state.characterBindings[avatar];
-        }
-        saveState(ctx);
-        const character = findCharacterByAvatar(ctx, avatar);
-        if (character && getCurrentCharacterAvatar(ctx) === avatar) {
-            await applyCharacterWorldBook(ctx, character);
-            if (snapshot.preset) {
-                applyCharacterPreset(ctx, character);
-            } else if (edit.presetOptionValue !== undefined) {
-                restorePresetOptionValue(edit.presetOptionValue);
-            }
-        }
-    }
     bindingEditState = null;
     expandedCharacterAvatar = null;
     pendingCharacterBindFocus = '';
-    refreshUI();
-    if (edit?.dirty) {
-        toast('info', '已取消编辑，未保存本次更改');
+    if (!edit) {
+        refreshUI();
+        return;
     }
+    const draft = normalizeCharacterBinding(edit.draft) || {};
+    const selectedWorlds = Array.isArray(draft.worldBooks) ? draft.worldBooks : [];
+    const presetName = draft.preset || '';
+    updateCharacterBinding(ctx, avatar, { worldBooks: selectedWorlds, preset: presetName });
+
+    const character = findCharacterByAvatar(ctx, avatar);
+    const name = character?.name || avatar;
+    if (character && getCurrentCharacterAvatar(ctx) === avatar) {
+        const worldResult = await applyCharacterWorldBook(ctx, character);
+        let presetMissing = '';
+        if (presetName) {
+            const presetResult = applyCharacterPreset(ctx, character);
+            if (presetResult.missing) {
+                presetMissing = presetResult.presetName;
+            }
+        }
+        const parts = [worldResult.effectiveWorlds.length
+            ? `世界书：${worldResult.effectiveWorlds.join(' | ')}`
+            : '已恢复默认世界书'];
+        if (presetName) {
+            parts.push(presetMissing ? `预设「${presetMissing}」不存在，未切换预设` : `预设：${presetName}`);
+        }
+        toast(presetMissing ? 'warning' : 'success', `已保存绑定并应用「${name}」：${parts.join('，')}`);
+    } else {
+        const parts = [];
+        if (selectedWorlds.length) {
+            parts.push(`世界书 ${selectedWorlds.length} 本`);
+        }
+        if (presetName) {
+            parts.push(`预设「${presetName}」`);
+        }
+        toast('success', parts.length
+            ? `已保存「${name}」的绑定：${parts.join('、')}`
+            : `已保存「${name}」的绑定（使用默认世界书与当前预设）`);
+    }
+    refreshUI();
 }
 
 async function onCharacterListClick(event) {
@@ -4958,7 +5093,7 @@ async function onCharacterListClick(event) {
             updateDeleteSelectionUI();
             return;
         }
-        if (action === 'toggle-char-bind' || action === 'cancel-char-bind') {
+        if (action === 'toggle-char-bind' || action === 'cancel-char-bind' || action === 'confirm-char-bind') {
             event.preventDefault();
             return;
         }
@@ -4986,20 +5121,16 @@ async function onCharacterListClick(event) {
         const panel = row.querySelector('.st-uas-char-bind');
         const isOpen = expandedCharacterAvatar === avatar && panel && !panel.hidden;
         if (isOpen) {
+            if (bindingEditState?.avatar === avatar && bindingEditState.dirty) {
+                toast('info', '已放弃未保存的绑定修改');
+            }
             expandedCharacterAvatar = null;
             pendingCharacterBindFocus = '';
             bindingEditState = null;
         } else {
             expandedCharacterAvatar = avatar;
             pendingCharacterBindFocus = actionButton.dataset.focus || 'world';
-            const ctx = getContext();
-            const presetSelect = document.getElementById('settings_preset_openai');
-            bindingEditState = {
-                avatar,
-                binding: cloneCharacterBinding(ctx ? getCharacterBinding(ctx, avatar) : {}),
-                presetOptionValue: presetSelect instanceof HTMLSelectElement ? presetSelect.value : undefined,
-                dirty: false,
-            };
+            ensureCharacterBindingEdit(avatar);
         }
         const ctx = getContext();
         if (ctx) {
@@ -5009,7 +5140,12 @@ async function onCharacterListClick(event) {
     }
     if (action === 'cancel-char-bind') {
         event.preventDefault();
-        await cancelCharacterBindingEdit(avatar);
+        cancelCharacterBindingEdit(avatar);
+        return;
+    }
+    if (action === 'confirm-char-bind') {
+        event.preventDefault();
+        await confirmCharacterBindingEdit(avatar);
     }
 }
 
@@ -5024,9 +5160,6 @@ async function onCharacterListChange(event) {
     if (!ctx) {
         return;
     }
-    const character = findCharacterByAvatar(ctx, avatar);
-    const name = character?.name || avatar;
-    const isCurrent = getCurrentCharacterAvatar(ctx) === avatar;
 
     if (target instanceof HTMLInputElement && target.dataset.role === 'char-delete-checkbox') {
         if (!deleteMode) {
@@ -5042,48 +5175,30 @@ async function onCharacterListChange(event) {
     }
 
     if (target instanceof HTMLInputElement && target.dataset.role === 'char-world-checkbox') {
-        if (bindingEditState?.avatar === avatar) {
-            bindingEditState.dirty = true;
-        }
+        const edit = ensureCharacterBindingEdit(avatar);
         const selectedWorlds = Array.from(row.querySelectorAll('input[data-role="char-world-checkbox"]:checked'))
-            .map(input => input.value);
-        updateCharacterBinding(ctx, avatar, { worldBooks: selectedWorlds });
-        if (character && isCurrent) {
-            const result = await applyCharacterWorldBook(ctx, character);
-            toast('success', result.effectiveWorlds.length
-                ? `「${name}」已切换模板世界书：${result.effectiveWorlds.join(' | ')}`
-                : `「${name}」已清空模板世界书`);
+            .map(input => input.value)
+            .filter(Boolean);
+        if (selectedWorlds.length) {
+            edit.draft.worldBooks = [...new Set(selectedWorlds)];
         } else {
-            toast('success', selectedWorlds.length
-                ? `已为「${name}」绑定 ${selectedWorlds.length} 本模板世界书`
-                : `已恢复「${name}」默认世界书`);
+            delete edit.draft.worldBooks;
         }
-        renderCharacterList(ctx, getState(ctx));
+        edit.dirty = true;
+        updateCharacterBindNote(row, true);
         return;
     }
 
     if (target instanceof HTMLSelectElement && target.dataset.role === 'char-preset-select') {
-        if (bindingEditState?.avatar === avatar) {
-            bindingEditState.dirty = true;
-        }
-        updateCharacterBinding(ctx, avatar, { preset: target.value });
-        if (character && isCurrent) {
-            if (target.value) {
-                const result = applyCharacterPreset(ctx, character);
-                if (result.missing) {
-                    toast('warning', `预设「${target.value}」不存在，未切换预设`);
-                } else {
-                    toast('success', `已为「${name}」切换预设：${result.presetName}`);
-                }
-            } else {
-                toast('success', `已取消「${name}」的预设绑定`);
-            }
+        const edit = ensureCharacterBindingEdit(avatar);
+        const value = String(target.value || '').trim();
+        if (value) {
+            edit.draft.preset = value;
         } else {
-            toast('success', target.value
-                ? `已为「${name}」绑定预设：${target.value}`
-                : `已取消「${name}」的预设绑定`);
+            delete edit.draft.preset;
         }
-        refreshUI();
+        edit.dirty = true;
+        updateCharacterBindNote(row, true);
     }
 }
 

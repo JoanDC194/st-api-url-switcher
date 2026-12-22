@@ -1007,6 +1007,13 @@
     margin-top: 0;
 }
 
+.st-uas-char-bind-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: 0 0 auto;
+}
+
 .st-uas-btn-cancel {
     flex: 0 0 auto;
     border-color: rgba(255, 138, 128, 0.45);
@@ -1754,7 +1761,12 @@
         height: 18px;
     }
 
-    .st-uas-char-bind-footer .st-uas-btn-cancel {
+    .st-uas-char-bind-actions {
+        flex: 1 1 100%;
+        justify-content: flex-end;
+    }
+
+    .st-uas-char-bind-footer .st-uas-btn {
         flex: 0 0 auto;
         min-height: 38px;
     }
