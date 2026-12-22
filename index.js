@@ -55,6 +55,7 @@ const originalCharacterExtras = new Map();
 const collapsedCharacterMeta = new Set();
 let worldInfoModulePromise = null;
 let worldInfoRuntimeRoot = null;
+let personaModulePromise = null;
 let deleteMode = false;
 let deleteInProgress = false;
 let deleteConfirmOpen = false;
@@ -317,6 +318,12 @@ function normalizeCharacterBinding(raw) {
     if (typeof raw.preset === 'string' && raw.preset.trim()) {
         binding.preset = raw.preset.trim();
     }
+    if (typeof raw.userAvatar === 'string' && raw.userAvatar.trim()) {
+        binding.userAvatar = raw.userAvatar.trim();
+        if (typeof raw.userName === 'string' && raw.userName.trim()) {
+            binding.userName = raw.userName.trim();
+        }
+    }
     return Object.keys(binding).length ? binding : null;
 }
 
@@ -327,6 +334,12 @@ function cloneCharacterBinding(binding) {
     }
     if (typeof binding?.preset === 'string' && binding.preset.trim()) {
         copy.preset = binding.preset.trim();
+    }
+    if (typeof binding?.userAvatar === 'string' && binding.userAvatar.trim()) {
+        copy.userAvatar = binding.userAvatar.trim();
+        if (typeof binding?.userName === 'string' && binding.userName.trim()) {
+            copy.userName = binding.userName.trim();
+        }
     }
     return copy;
 }
@@ -1169,6 +1182,21 @@ function updateCharacterBinding(ctx, avatar, patch) {
             delete current.preset;
         }
     }
+    if ('userAvatar' in patch) {
+        const value = typeof patch.userAvatar === 'string' ? patch.userAvatar.trim() : '';
+        if (value) {
+            current.userAvatar = value;
+            const name = typeof patch.userName === 'string' ? patch.userName.trim() : '';
+            if (name) {
+                current.userName = name;
+            } else {
+                delete current.userName;
+            }
+        } else {
+            delete current.userAvatar;
+            delete current.userName;
+        }
+    }
     if (Object.keys(current).length) {
         state.characterBindings[avatar] = current;
     } else {
@@ -1473,6 +1501,176 @@ function applyCharacterPreset(ctx, character) {
         }
     }
     return { applied: true, missing: false, presetName };
+}
+
+function loadPersonaModule() {
+    if (!personaModulePromise) {
+        const candidates = [];
+        try {
+            candidates.push(new URL('../../../personas.js', import.meta.url).href);
+        } catch {
+            // 忽略
+        }
+        try {
+            candidates.push(new URL('/scripts/personas.js', location.origin).href);
+        } catch {
+            // 忽略
+        }
+        personaModulePromise = (async () => {
+            for (const url of candidates) {
+                try {
+                    const mod = await import(url);
+                    if (mod && typeof mod.setUserAvatar === 'function') {
+                        return mod;
+                    }
+                } catch {
+                    // 尝试下一个候选地址
+                }
+            }
+            return null;
+        })();
+    }
+    return personaModulePromise;
+}
+
+async function ensurePersonaRuntime() {
+    const mod = await loadPersonaModule();
+    if (mod && typeof mod.setUserAvatar === 'function') {
+        return mod;
+    }
+    return null;
+}
+
+function getPersonaList(ctx = getContext()) {
+    const personas = ctx?.powerUserSettings?.personas;
+    if (!personas || typeof personas !== 'object') {
+        return [];
+    }
+    const list = [];
+    for (const [avatar, name] of Object.entries(personas)) {
+        const id = String(avatar ?? '').trim();
+        if (!id) {
+            continue;
+        }
+        list.push({ avatar: id, name: String(name ?? '').trim() || id });
+    }
+    list.sort((a, b) => a.name.localeCompare(b.name));
+    return list;
+}
+
+function getPersonaOptionLabel(persona, allPersonas) {
+    const duplicateCount = allPersonas.filter(item => item.name === persona.name).length;
+    return duplicateCount > 1 ? `${persona.name}（${persona.avatar}）` : persona.name;
+}
+
+function getPersonaLockConflict(ctx, character, boundAvatar) {
+    const personas = getPersonaList(ctx);
+    const chatLockedAvatar = String(ctx?.chatMetadata?.persona || '').trim();
+    if (chatLockedAvatar && chatLockedAvatar !== boundAvatar) {
+        const locked = personas.find(persona => persona.avatar === chatLockedAvatar);
+        return { lockType: 'chat', lockedName: locked?.name || chatLockedAvatar };
+    }
+    const descriptions = ctx?.powerUserSettings?.persona_descriptions;
+    if (descriptions && typeof descriptions === 'object' && character?.avatar) {
+        const connected = [];
+        for (const [personaAvatar, description] of Object.entries(descriptions)) {
+            const connections = Array.isArray(description?.connections) ? description.connections : [];
+            if (connections.some(connection => connection && connection.type === 'character' && connection.id === character.avatar)) {
+                const id = String(personaAvatar || '').trim();
+                if (id) {
+                    connected.push(id);
+                }
+            }
+        }
+        if (connected.length && !connected.includes(boundAvatar)) {
+            const lockedAvatar = connected[0];
+            const locked = personas.find(persona => persona.avatar === lockedAvatar);
+            return { lockType: 'character', lockedName: locked?.name || lockedAvatar };
+        }
+    }
+    return null;
+}
+
+function getCharacterUserResultWarning(result) {
+    if (!result || result.applied || !result.personaName) {
+        return '';
+    }
+    if (result.missing) {
+        return `绑定用户「${result.personaName}」不存在，未切换用户`;
+    }
+    if (result.locked) {
+        const lockLabel = result.lockType === 'chat' ? '当前聊天' : '当前角色';
+        return `${lockLabel}已锁定用户「${result.lockedName}」，未自动切换到「${result.personaName}」，请先在酒馆里解除人设锁定`;
+    }
+    if (result.unsupported) {
+        return '当前酒馆版本不支持自动切换用户人设';
+    }
+    if (result.failed) {
+        return `切换用户「${result.personaName}」失败，请查看控制台日志`;
+    }
+    return '';
+}
+
+async function applyCharacterUser(ctx, character) {
+    const result = {
+        applied: false,
+        missing: false,
+        locked: false,
+        unsupported: false,
+        failed: false,
+        lockType: '',
+        lockedName: '',
+        personaName: '',
+    };
+    const avatar = character?.avatar || '';
+    const binding = avatar ? (getState(ctx).characterBindings?.[avatar] || {}) : {};
+    const boundAvatar = String(binding.userAvatar || '').trim();
+    if (!boundAvatar) {
+        return result;
+    }
+    const personas = getPersonaList(ctx);
+    const boundPersona = personas.find(persona => persona.avatar === boundAvatar);
+    const boundName = boundPersona?.name || String(binding.userName || '').trim() || boundAvatar;
+    result.personaName = boundName;
+    if (!boundPersona) {
+        result.missing = true;
+        return result;
+    }
+    const conflict = getPersonaLockConflict(ctx, character, boundAvatar);
+    if (conflict) {
+        result.locked = true;
+        result.lockType = conflict.lockType;
+        result.lockedName = conflict.lockedName;
+        return result;
+    }
+    const mod = await ensurePersonaRuntime();
+    if (!mod) {
+        result.unsupported = true;
+        return result;
+    }
+    const currentAvatar = String(mod.user_avatar || '').trim();
+    if (currentAvatar !== boundAvatar) {
+        const powerUser = ctx?.powerUserSettings;
+        const hadAutoLock = powerUser && typeof powerUser === 'object' && 'persona_auto_lock' in powerUser;
+        const autoLockBefore = hadAutoLock ? powerUser.persona_auto_lock : undefined;
+        if (hadAutoLock) {
+            // 插件按角色切换用户时不希望触发酒馆的自动锁定人设功能
+            powerUser.persona_auto_lock = false;
+        }
+        try {
+            await mod.setUserAvatar(boundAvatar, { toastPersonaNameChange: false });
+        } catch (error) {
+            console.warn(`[${MODULE_NAME}] 切换用户人设失败`, error);
+            result.failed = true;
+            return result;
+        } finally {
+            if (hadAutoLock) {
+                powerUser.persona_auto_lock = autoLockBefore;
+            }
+        }
+    }
+    result.applied = true;
+    return result;
 }
 
 /* ---------------------------- 角色删除 ---------------------------- */
@@ -3583,9 +3781,14 @@ async function switchCharacterTo(avatar) {
     const worldResult = await applyCharacterWorldBook(afterCtx, character);
     const regexResult = applyCharacterRegex(afterCtx, character);
     const presetResult = applyCharacterPreset(afterCtx, character);
+    const userResult = await applyCharacterUser(afterCtx, character);
 
     if (presetResult.missing) {
         toast('warning', `预设「${presetResult.presetName}」不存在，未切换预设`);
+    }
+    const userWarning = getCharacterUserResultWarning(userResult);
+    if (userWarning) {
+        toast('warning', userWarning);
     }
     const summary = [`已切换到「${character.name || avatar}」`];
     if (worldResult.effectiveWorlds.length) {
@@ -3596,6 +3799,9 @@ async function switchCharacterTo(avatar) {
     }
     if (presetResult.applied) {
         summary.push(`预设：${presetResult.presetName}`);
+    }
+    if (userResult.applied) {
+        summary.push(`用户：${userResult.personaName}`);
     }
     toast('success', summary.join('，'));
     pendingCharacterScrollAvatar = avatar;
@@ -4832,6 +5038,7 @@ function renderCharacterList(ctx, state) {
     const currentAvatar = getCurrentCharacterAvatar(ctx);
     const worldNames = getWorldBookNames();
     const presetNames = getPresetNames();
+    const personaList = getPersonaList(ctx);
     let orderedCharacters = characters.slice();
     if (currentAvatar) {
         const currentIndex = orderedCharacters.findIndex(character => character?.avatar === currentAvatar);
@@ -4958,7 +5165,19 @@ function renderCharacterList(ctx, state) {
         const presetRow = createCharacterMetaRow('预设', binding.preset ? 'is-bound' : '');
         presetRow.valueEl.textContent = binding.preset || '跟随当前';
 
-        metaEl.append(worldRow.rowEl, regexRow.rowEl, presetRow.rowEl);
+        const boundUserPersona = binding.userAvatar
+            ? personaList.find(persona => persona.avatar === binding.userAvatar)
+            : null;
+        const boundUserMissing = !!binding.userAvatar && !boundUserPersona;
+        const userRow = createCharacterMetaRow('用户', binding.userAvatar ? 'is-bound' : '');
+        if (binding.userAvatar) {
+            const userDisplay = boundUserPersona?.name || binding.userName || binding.userAvatar;
+            userRow.valueEl.textContent = boundUserMissing ? `${userDisplay}（当前不存在）` : userDisplay;
+        } else {
+            userRow.valueEl.textContent = '跟随当前';
+        }
+
+        metaEl.append(worldRow.rowEl, regexRow.rowEl, presetRow.rowEl, userRow.rowEl);
 
         const foldButton = document.createElement('button');
         foldButton.type = 'button';
@@ -4987,7 +5206,13 @@ function renderCharacterList(ctx, state) {
         bindPresetButton.dataset.action = 'toggle-char-bind';
         bindPresetButton.dataset.focus = 'preset';
         bindPresetButton.textContent = '绑定预设';
-        actions.append(bindWorldButton, bindPresetButton);
+        const bindUserButton = document.createElement('button');
+        bindUserButton.type = 'button';
+        bindUserButton.className = 'st-uas-btn st-uas-btn-small';
+        bindUserButton.dataset.action = 'toggle-char-bind';
+        bindUserButton.dataset.focus = 'user';
+        bindUserButton.textContent = '绑定用户';
+        actions.append(bindWorldButton, bindPresetButton, bindUserButton);
         row.appendChild(actions);
 
         const bindPanel = document.createElement('div');
@@ -5056,6 +5281,34 @@ function renderCharacterList(ctx, state) {
         presetSelect.value = binding.preset || '';
         presetField.append(presetLabel, presetSelect);
 
+        const userField = document.createElement('label');
+        userField.className = 'st-uas-field';
+        const userLabel = document.createElement('span');
+        userLabel.className = 'st-uas-field-label';
+        userLabel.textContent = '用户（User / 人设）';
+        const userSelect = document.createElement('select');
+        userSelect.className = 'st-uas-input st-uas-select';
+        userSelect.dataset.role = 'char-user-select';
+        const autoUserOption = document.createElement('option');
+        autoUserOption.value = '';
+        autoUserOption.textContent = '不绑定（保持当前用户）';
+        userSelect.appendChild(autoUserOption);
+        for (const persona of personaList) {
+            const option = document.createElement('option');
+            option.value = persona.avatar;
+            option.textContent = getPersonaOptionLabel(persona, personaList);
+            userSelect.appendChild(option);
+        }
+        if (binding.userAvatar && boundUserMissing) {
+            const option = document.createElement('option');
+            option.value = binding.userAvatar;
+            option.textContent = `${binding.userName || binding.userAvatar}（当前不存在）`;
+            option.disabled = true;
+            userSelect.appendChild(option);
+        }
+        userSelect.value = binding.userAvatar || '';
+        userField.append(userLabel, userSelect);
+
         const bindFooter = document.createElement('div');
         bindFooter.className = 'st-uas-char-bind-footer';
         const bindNote = document.createElement('div');
@@ -5076,7 +5329,7 @@ function renderCharacterList(ctx, state) {
         bindActions.append(cancelButton, confirmButton);
         bindFooter.append(bindNote, bindActions);
 
-        bindPanel.append(worldField, presetField, bindFooter);
+        bindPanel.append(worldField, presetField, userField, bindFooter);
         row.appendChild(bindPanel);
         listEl.appendChild(row);
         updateCharacterMetaFold(row, avatar);
@@ -5087,7 +5340,9 @@ function renderCharacterList(ctx, state) {
         if (bindPanel.hidden === false && pendingCharacterBindFocus) {
             const focusTarget = pendingCharacterBindFocus === 'preset'
                 ? presetSelect
-                : worldChecklist.querySelector('input[data-role="char-world-checkbox"]') || presetSelect;
+                : (pendingCharacterBindFocus === 'user'
+                    ? userSelect
+                    : worldChecklist.querySelector('input[data-role="char-world-checkbox"]') || presetSelect);
             pendingCharacterBindFocus = '';
             requestAnimationFrame(() => {
                 try {
@@ -5172,7 +5427,14 @@ async function confirmCharacterBindingEdit(avatar) {
     const draft = normalizeCharacterBinding(edit.draft) || {};
     const selectedWorlds = Array.isArray(draft.worldBooks) ? draft.worldBooks : [];
     const presetName = draft.preset || '';
-    updateCharacterBinding(ctx, avatar, { worldBooks: selectedWorlds, preset: presetName });
+    const userAvatar = draft.userAvatar || '';
+    const userName = draft.userName || '';
+    updateCharacterBinding(ctx, avatar, {
+        worldBooks: selectedWorlds,
+        preset: presetName,
+        userAvatar,
+        userName,
+    });
 
     const character = findCharacterByAvatar(ctx, avatar);
     const name = character?.name || avatar;
@@ -5185,11 +5447,19 @@ async function confirmCharacterBindingEdit(avatar) {
                 presetMissing = presetResult.presetName;
             }
         }
+        const userResult = await applyCharacterUser(ctx, character);
         const parts = [worldResult.effectiveWorlds.length
             ? `世界书：${worldResult.effectiveWorlds.join(' | ')}`
             : '已恢复默认世界书'];
         if (presetName) {
             parts.push(presetMissing ? `预设「${presetMissing}」不存在，未切换预设` : `预设：${presetName}`);
+        }
+        if (userResult.applied) {
+            parts.push(`用户：${userResult.personaName}`);
+        }
+        const userWarning = getCharacterUserResultWarning(userResult);
+        if (userWarning) {
+            toast('warning', userWarning);
         }
         toast(presetMissing ? 'warning' : 'success', `已保存绑定并应用「${name}」：${parts.join('，')}`);
     } else {
@@ -5200,9 +5470,12 @@ async function confirmCharacterBindingEdit(avatar) {
         if (presetName) {
             parts.push(`预设「${presetName}」`);
         }
+        if (userAvatar) {
+            parts.push(`用户「${userName || userAvatar}」`);
+        }
         toast('success', parts.length
             ? `已保存「${name}」的绑定：${parts.join('、')}`
-            : `已保存「${name}」的绑定（使用默认世界书与当前预设）`);
+            : `已保存「${name}」的绑定（使用默认世界书、当前预设与当前用户）`);
     }
     refreshUI();
 }
@@ -5332,6 +5605,23 @@ async function onCharacterListChange(event) {
             edit.draft.preset = value;
         } else {
             delete edit.draft.preset;
+        }
+        edit.dirty = true;
+        updateCharacterBindNote(row, true);
+        return;
+    }
+
+    if (target instanceof HTMLSelectElement && target.dataset.role === 'char-user-select') {
+        const edit = ensureCharacterBindingEdit(avatar);
+        const value = String(target.value || '').trim();
+        if (value) {
+            const personas = getPersonaList(getContext());
+            const selectedPersona = personas.find(persona => persona.avatar === value);
+            edit.draft.userAvatar = value;
+            edit.draft.userName = selectedPersona?.name || value;
+        } else {
+            delete edit.draft.userAvatar;
+            delete edit.draft.userName;
         }
         edit.dirty = true;
         updateCharacterBindNote(row, true);
