@@ -1307,7 +1307,51 @@ function getEffectiveWorldsForCharacter(ctx, character) {
     return { worlds: defaults, bound: false, defaults };
 }
 
-// 只切换当前运行期的世界书引用和追加书，不保存角色卡或酒馆设置
+// 同步酒馆当前启用的全局世界书选择，让世界书切换在酒馆界面和生成时都真正生效
+function syncWorldInfoSelection(worldNames) {
+    const names = [...new Set((Array.isArray(worldNames) ? worldNames : [])
+        .map(value => String(value ?? '').trim())
+        .filter(Boolean))];
+    const select = document.getElementById('world_info');
+    if (!(select instanceof HTMLSelectElement)) {
+        return false;
+    }
+    const matchedValues = [];
+    for (const option of Array.from(select.options)) {
+        const text = String(option.textContent || '').trim();
+        if (names.includes(text)) {
+            matchedValues.push(option.value);
+        }
+    }
+    const jq = globalThis.jQuery || globalThis.$;
+    if (typeof jq === 'function') {
+        try {
+            jq(select).val(matchedValues).trigger('change');
+            return true;
+        } catch (error) {
+            console.warn(`[${MODULE_NAME}] 同步酒馆世界书选择失败`, error);
+        }
+    }
+    const matchedSet = new Set(matchedValues);
+    let changed = false;
+    for (const option of Array.from(select.options)) {
+        const shouldSelect = matchedSet.has(option.value);
+        if (option.selected !== shouldSelect) {
+            option.selected = shouldSelect;
+            changed = true;
+        }
+    }
+    if (changed) {
+        try {
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+        } catch {
+            // 忽略
+        }
+    }
+    return true;
+}
+
+// 切换当前运行期的世界书引用和追加书，并把酒馆当前启用的世界书同步为角色的有效世界书
 async function applyCharacterWorldBook(ctx, character) {
     if (!character || typeof character !== 'object') {
         return { effectiveWorlds: [], effectiveWorld: '', cardWorld: '', bound: false, overridden: false };
@@ -1329,6 +1373,7 @@ async function applyCharacterWorldBook(ctx, character) {
         character.data.extensions.world = primary;
     }
     setRuntimeCharLoreExtras(avatar, effectiveWorlds.slice(1));
+    syncWorldInfoSelection(effectiveWorlds);
     return {
         effectiveWorlds,
         effectiveWorld: primary,
@@ -1404,15 +1449,27 @@ function applyCharacterPreset(ctx, character) {
     }
     if (select.value !== option.value) {
         select.value = option.value;
-        try {
-            select.dispatchEvent(new Event('input', { bubbles: true }));
-        } catch {
-            // 忽略
+        const jq = globalThis.jQuery || globalThis.$;
+        let triggered = false;
+        if (typeof jq === 'function') {
+            try {
+                jq(select).trigger('input').trigger('change');
+                triggered = true;
+            } catch {
+                triggered = false;
+            }
         }
-        try {
-            select.dispatchEvent(new Event('change', { bubbles: true }));
-        } catch {
-            // 忽略
+        if (!triggered) {
+            try {
+                select.dispatchEvent(new Event('input', { bubbles: true }));
+            } catch {
+                // 忽略
+            }
+            try {
+                select.dispatchEvent(new Event('change', { bubbles: true }));
+            } catch {
+                // 忽略
+            }
         }
     }
     return { applied: true, missing: false, presetName };
