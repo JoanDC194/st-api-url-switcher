@@ -687,6 +687,8 @@
 }
 
 .st-uas-char-status {
+    flex: 1 1 auto;
+    min-width: 0;
     font-size: 12px;
     opacity: 0.68;
 }
@@ -1026,10 +1028,17 @@
 }
 
 /* 角色多选删除 */
+.st-uas-char-toolbar .st-uas-btn-char-refresh {
+    flex: 0 0 auto;
+    min-width: 38px;
+    padding: 6px 10px;
+}
+
 .st-uas-char-toolbar .st-uas-btn-delete-toggle {
     flex: 0 0 auto;
     min-width: 38px;
     padding: 6px 10px;
+    margin-left: auto;
 }
 
 .st-uas-char-toolbar .st-uas-btn-delete-toggle.is-danger {
@@ -1676,6 +1685,13 @@
     .st-uas-char-toolbar .st-uas-btn {
         flex: 1 1 auto;
         min-height: 44px;
+    }
+
+    .st-uas-char-toolbar .st-uas-btn-char-refresh {
+        flex: 0 0 auto;
+        min-width: 44px;
+        width: auto;
+        padding: 8px 10px;
     }
 
     .st-uas-char-toolbar .st-uas-btn-delete-toggle {

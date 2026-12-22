@@ -2231,7 +2231,7 @@ async function executeCharacterDeletion() {
     }
 }
 
-async function readLocalCharacters() {
+async function readLocalCharacters(forceReload = false) {
     if (characterReadInProgress) {
         return;
     }
@@ -2244,7 +2244,7 @@ async function readLocalCharacters() {
     try {
         await ensureWorldInfoRuntime();
         let list = getCharacterList(ctx);
-        if (!list.length && typeof ctx.getCharacters === 'function') {
+        if ((!list.length || forceReload) && typeof ctx.getCharacters === 'function') {
             try {
                 await ctx.getCharacters();
             } catch (error) {
@@ -2271,7 +2271,9 @@ async function readLocalCharacters() {
         expandedCharacterAvatar = null;
         pendingCharacterBindFocus = '';
         bindingEditState = null;
-        toast('success', `已读取 ${loadedCount} 张本地角色卡`);
+        toast('success', forceReload
+            ? `已刷新并重新读取 ${loadedCount} 张本地角色卡`
+            : `已读取 ${loadedCount} 张本地角色卡`);
     } finally {
         characterReadInProgress = false;
         refreshUI();
@@ -3706,11 +3708,14 @@ function ensurePanel() {
                         <button type="button" class="st-uas-btn st-uas-btn-primary" id="st-uas-read-characters">
                             <i class="fa-solid fa-address-book" aria-hidden="true"></i><span>读取角色卡</span>
                         </button>
-                        <button type="button" class="st-uas-btn st-uas-btn-delete-toggle" id="st-uas-delete-characters" title="删除角色" aria-label="删除角色" aria-pressed="false">
-                            <i class="fa-solid fa-trash-can" aria-hidden="true"></i><span class="st-uas-delete-mode-label" hidden>删除角色</span>
+                        <button type="button" class="st-uas-btn st-uas-btn-char-refresh" id="st-uas-refresh-characters" title="刷新角色卡" aria-label="刷新角色卡">
+                            <i class="fa-solid fa-rotate-right" aria-hidden="true"></i>
                         </button>
                         <button type="button" class="st-uas-btn st-uas-btn-small st-uas-btn-delete-cancel" id="st-uas-delete-cancel-mode" hidden>取消多选</button>
                         <span class="st-uas-char-status" id="st-uas-char-status">点击读取本地角色卡</span>
+                        <button type="button" class="st-uas-btn st-uas-btn-delete-toggle" id="st-uas-delete-characters" title="删除角色" aria-label="删除角色" aria-pressed="false">
+                            <i class="fa-solid fa-trash-can" aria-hidden="true"></i><span class="st-uas-delete-mode-label" hidden>删除角色</span>
+                        </button>
                     </div>
                     <div class="st-uas-field-note st-uas-char-note">读取后自动匹配角色卡默认世界书、角色卡标签与酒馆里手动贴的标签、角色卡正则；可点「绑定世界书栏目（可多选）/ 绑定预设」设置切换模板，不会修改角色卡。</div>
                     <div class="st-uas-char-list" id="st-uas-char-list" hidden></div>
@@ -3786,6 +3791,7 @@ function ensurePanel() {
     const fetchModelsButton = $id('st-uas-fetch-models');
     const list = $id('st-uas-list');
     const readCharactersButton = $id('st-uas-read-characters');
+    const refreshCharactersButton = $id('st-uas-refresh-characters');
     const deleteCharactersButton = $id('st-uas-delete-characters');
     const deleteCancelModeButton = $id('st-uas-delete-cancel-mode');
     const deleteConfirmModal = $id('st-uas-delete-confirm');
@@ -3872,6 +3878,9 @@ function ensurePanel() {
     });
     readCharactersButton?.addEventListener('click', () => {
         readLocalCharacters();
+    });
+    refreshCharactersButton?.addEventListener('click', () => {
+        readLocalCharacters(true);
     });
     deleteCharactersButton?.addEventListener('click', async () => {
         if (deleteInProgress) {
@@ -4749,6 +4758,14 @@ function renderCharacterList(ctx, state) {
         readButton.disabled = characterReadInProgress;
         const label = readButton.querySelector('span') || readButton;
         label.textContent = characterReadInProgress ? '读取中…' : '读取角色卡';
+    }
+    const refreshButton = document.getElementById('st-uas-refresh-characters');
+    if (refreshButton) {
+        refreshButton.disabled = characterReadInProgress || deleteInProgress;
+        const refreshIcon = refreshButton.querySelector('i');
+        if (refreshIcon) {
+            refreshIcon.classList.toggle('fa-spin', characterReadInProgress);
+        }
     }
     if (deleteButton) {
         deleteButton.disabled = deleteInProgress;
