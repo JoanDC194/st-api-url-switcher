@@ -182,6 +182,36 @@ function getCurrentUrl(ctx, target = getUrlTarget(ctx)) {
     return normalizeUrl(oai?.[target.field]);
 }
 
+function getCurrentProxyPassword(ctx = getContext()) {
+    for (const selector of PROXY_PASSWORD_SELECTORS) {
+        const input = document.querySelector(selector);
+        if (input && typeof input.value === 'string' && input.value.trim()) {
+            return input.value.trim();
+        }
+    }
+    const oai = getOaiSettings(ctx);
+    return typeof oai?.proxy_password === 'string' ? oai.proxy_password.trim() : '';
+}
+
+// 编辑条目时按条目自身保存的 API 类型处理，避免受酒馆当前切换的 API 类型影响
+function resolveFormTarget(ctx, existing) {
+    const currentTarget = getUrlTarget(ctx);
+    if (!existing?.field) {
+        return currentTarget;
+    }
+    const source = existing.source
+        || getEntrySource(existing)
+        || (existing.field === currentTarget.field ? currentTarget.source : '');
+    const supported = existing.field === 'custom_url' || existing.field === 'reverse_proxy';
+    return {
+        source,
+        sourceLabel: getSourceLabel(source),
+        supported,
+        field: existing.field,
+        selector: existing.field === 'custom_url' ? '#custom_api_url_text' : '#openai_reverse_proxy',
+    };
+}
+
 function getPresetName(ctx) {
     const select = document.getElementById('settings_preset_openai');
     const text = select?.selectedOptions?.[0]?.textContent?.trim();
@@ -438,6 +468,48 @@ function makeKeyHint(key) {
 
 function entryHasBoundKey(entry) {
     return !!(entry && (entry.apiKey || entry.secretId));
+}
+
+async function readActiveCustomSecret(ctx = getContext()) {
+    const secretState = await readCustomSecretState(ctx);
+    const list = secretState?.[CUSTOM_SECRET_KEY];
+    if (!Array.isArray(list)) {
+        return null;
+    }
+    return list.find(secret => secret && secret.active && typeof secret.id === 'string' && secret.id) || null;
+}
+
+// 把酒馆当前生效的 KEY 绑定到条目（自定义 API 记录当前活跃密钥 ID，反向代理记录当前 Proxy Password）
+async function bindCurrentKeyToEntry(ctx, entry, keyField = entry?.field || '') {
+    if (!entry || !keyField) {
+        return { bound: false, missing: true };
+    }
+    if (keyField === 'custom_url') {
+        const active = await readActiveCustomSecret(ctx);
+        if (!active) {
+            return { bound: false, missing: true };
+        }
+        entry.secretId = active.id;
+        delete entry.apiKey;
+        if (typeof active.value === 'string') {
+            const visible = active.value.replace(/\*/g, '').trim();
+            if (visible) {
+                entry.keyHint = makeKeyHint(visible);
+            }
+        }
+        return { bound: true };
+    }
+    if (keyField === 'reverse_proxy') {
+        const password = getCurrentProxyPassword(ctx);
+        if (!password) {
+            return { bound: false, missing: true };
+        }
+        entry.apiKey = password;
+        entry.keyHint = makeKeyHint(password);
+        delete entry.secretId;
+        return { bound: true };
+    }
+    return { bound: false, missing: true };
 }
 
 function getEntryModelName(entry) {
@@ -4028,7 +4100,7 @@ function ensurePanel() {
         refreshUI();
     });
 
-    saveCurrentButton?.addEventListener('click', () => {
+    saveCurrentButton?.addEventListener('click', async () => {
         const ctx = getContext();
         if (!ctx) {
             return;
@@ -4060,6 +4132,7 @@ function ensurePanel() {
             field: target.field,
             source: target.source,
         };
+        const keyResult = await bindCurrentKeyToEntry(ctx, entry, target.field);
         const currentModel = getCurrentModelForTarget(ctx, target);
         if (currentModel) {
             entry.model = currentModel;
@@ -4068,7 +4141,7 @@ function ensurePanel() {
         state.activeId = entry.id;
         saveState(ctx);
         refreshUI();
-        toast('success', `已保存当前地址为「${entry.name}」`);
+        toast('success', `已保存当前地址为「${entry.name}」${keyResult.bound ? '（已绑定当前 KEY）' : '（当前未填写 KEY，模板未绑定 KEY）'}`);
     });
 
     addNewButton?.addEventListener('click', () => {
@@ -4512,7 +4585,8 @@ async function onFetchModelsClick() {
         return;
     }
 
-    const target = getUrlTarget(ctx);
+    const currentTarget = getUrlTarget(ctx);
+    const target = resolveFormTarget(ctx, existing);
     const oldField = existing?.field || '';
     const nextField = target.supported ? target.field : oldField;
     const nextSource = target.supported ? target.source : (existing?.source || '');
@@ -4523,12 +4597,20 @@ async function onFetchModelsClick() {
 
     const keyValue = String(keyInput?.value ?? '').trim();
     const clearKey = !!clearKeyInput?.checked && formMode === 'edit';
+    const canBorrowCurrentKey = !clearKey
+        && !keyValue
+        && !(existing && entryHasBoundKey(existing))
+        && (!existing || normalizeUrl(existing.url) === url)
+        && currentTarget.supported
+        && currentTarget.field === nextField
+        && !!normalizeUrl(getCurrentUrl(ctx, currentTarget))
+        && normalizeUrl(getCurrentUrl(ctx, currentTarget)) === url;
     const hasBoundCustomSecret = formMode === 'edit'
         && nextField === 'custom_url'
         && !clearKey
-        && !!existing?.secretId
-        && (!existing.field || existing.field === 'custom_url');
-    if (nextField === 'custom_url' && !keyValue && !hasBoundCustomSecret) {
+        && (!!existing?.secretId || canBorrowCurrentKey)
+        && (!existing?.field || existing.field === 'custom_url');
+    if (nextField === 'custom_url' && !keyValue && !hasBoundCustomSecret && !canBorrowCurrentKey) {
         setModelNote('未绑定 KEY 时不会使用酒馆当前生效的 KEY。');
         showFormError(formMode === 'add'
             ? '请先在 API Key 栏填写该地址的 KEY 再拉取模型。'
@@ -4548,6 +4630,9 @@ async function onFetchModelsClick() {
     setFormFetching(true);
     setModelNote('正在按酒馆同款方式拉取模型…');
     try {
+        if (canBorrowCurrentKey) {
+            await bindCurrentKeyToEntry(ctx, tempEntry, nextField);
+        }
         if (nextField === 'custom_url') {
             if (clearKey) {
                 delete tempEntry.secretId;
@@ -4591,10 +4676,22 @@ async function onFetchModelsClick() {
                 if (latestEntry) {
                     latestEntry.models = formModels.slice();
                     latestEntry.model = chosenModel;
+                    if (canBorrowCurrentKey && entryHasBoundKey(tempEntry)) {
+                        if (tempEntry.secretId) {
+                            latestEntry.secretId = tempEntry.secretId;
+                            delete latestEntry.apiKey;
+                        } else if (tempEntry.apiKey) {
+                            latestEntry.apiKey = tempEntry.apiKey;
+                            delete latestEntry.secretId;
+                        }
+                        if (tempEntry.keyHint) {
+                            latestEntry.keyHint = tempEntry.keyHint;
+                        }
+                    }
                     saveState(ctx);
                     refreshUI();
                 }
-                setModelNote(`已拉取并保存 ${models.length} 个模型；可在下拉框切换后点「保存修改」。`);
+                setModelNote(`已拉取并保存 ${models.length} 个模型${canBorrowCurrentKey && entryHasBoundKey(tempEntry) ? '（已自动绑定当前 KEY）' : ''}；可在下拉框切换后点「保存修改」。`);
             } else {
                 setModelNote(`已拉取 ${models.length} 个模型；点击「保存修改」后会保存到该条目。`);
             }
@@ -4657,8 +4754,6 @@ async function onSubmitForm(event) {
     }
 
     try {
-        const target = getUrlTarget(ctx);
-        const current = target.supported ? getCurrentUrl(ctx, target) : '';
         const existing = formMode === 'edit' && editingId
             ? state.entries.find(item => item.id === editingId)
             : null;
@@ -4667,12 +4762,18 @@ async function onSubmitForm(event) {
             refreshUI();
             return;
         }
-
+        const currentTarget = getUrlTarget(ctx);
+        const current = currentTarget.supported ? getCurrentUrl(ctx, currentTarget) : '';
+        const target = resolveFormTarget(ctx, existing);
         const entry = existing || { id: createId(), name, url };
         const oldModel = existing ? getEntryModelName(existing) : '';
         const wasActive = !!existing && state.activeId === entry.id;
         const urlChanged = !!existing && normalizeUrl(existing.url) !== url;
-        const willBeCurrent = target.supported && !!current && normalizeUrl(current) === url;
+        const willBeCurrent = currentTarget.supported
+            && !!current
+            && normalizeUrl(current) === url
+            && (!existing?.field || existing.field === currentTarget.field)
+            && (!existing?.source || !currentTarget.source || existing.source === currentTarget.source);
         const oldField = entry.field || '';
         const nextField = target.supported ? target.field : oldField;
 
@@ -4734,6 +4835,16 @@ async function onSubmitForm(event) {
             }
         }
 
+        // 留空且未绑定 KEY 时，如果该条目地址正对应当前生效地址，自动绑定酒馆当前 KEY
+        if (!entryHasBoundKey(entry) && !clearKey && !keyValue && keyKind) {
+            const activeTarget = getUrlTarget(ctx);
+            if (activeTarget.supported
+                && activeTarget.field === keyKind
+                && normalizeUrl(getCurrentUrl(ctx, activeTarget)) === url) {
+                await bindCurrentKeyToEntry(ctx, entry, keyKind);
+            }
+        }
+
         const modelSelect = document.getElementById('st-uas-model-select');
         const chosenModel = String(modelSelect?.value ?? '').trim();
         if (Array.isArray(formModels) && formModels.length) {
@@ -4746,8 +4857,8 @@ async function onSubmitForm(event) {
                 ? chosenModel
                 : (getEntryModelName(entry) || entry.models[0]);
         }
-        if (!getEntryModelName(entry) && willBeCurrent && target.supported) {
-            const currentModel = getCurrentModelForTarget(ctx, target);
+        if (!getEntryModelName(entry) && willBeCurrent && currentTarget.supported) {
+            const currentModel = getCurrentModelForTarget(ctx, currentTarget);
             if (currentModel) {
                 entry.model = currentModel;
             }
