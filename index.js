@@ -671,9 +671,14 @@ async function deleteInactiveCustomSecret(ctx, id) {
     if (!id) {
         return;
     }
+    // 仍有其他条目引用该密钥时不能清理（例如复制出的副本共用同一个密钥）
+    const currentState = getState(ctx);
+    if (currentState.entries.some(entry => entry && entry.secretId === id)) {
+        return;
+    }
     try {
-        const state = await readCustomSecretState(ctx);
-        const list = state?.[CUSTOM_SECRET_KEY];
+        const secretState = await readCustomSecretState(ctx);
+        const list = secretState?.[CUSTOM_SECRET_KEY];
         const secret = Array.isArray(list) ? list.find(item => item.id === id) : null;
         if (!secret || secret.active) {
             return;
@@ -4451,7 +4456,7 @@ function chooseCurrentTemplateName(entries) {
     return `当前模版${index}`;
 }
 
-function duplicateEntry(id) {
+async function duplicateEntry(id) {
     const ctx = getContext();
     if (!ctx) {
         return;
@@ -4475,10 +4480,23 @@ function duplicateEntry(id) {
     if (Array.isArray(source.models)) {
         copy.models = source.models.slice();
     }
+    // 原模板未绑定 KEY 时，如果地址正好是当前生效地址，自动补绑当前生效的 KEY
+    if (!entryHasBoundKey(copy)) {
+        const currentTarget = getUrlTarget(ctx);
+        const keyField = copy.field || (currentTarget.supported ? currentTarget.field : '');
+        if (keyField
+            && currentTarget.supported
+            && currentTarget.field === keyField
+            && normalizeUrl(getCurrentUrl(ctx, currentTarget)) === normalizeUrl(copy.url)) {
+            await bindCurrentKeyToEntry(ctx, copy, keyField);
+        }
+    }
     state.entries.splice(index + 1, 0, copy);
     saveState(ctx);
     refreshUI();
-    toast('success', `已复制为「${copy.name}」`);
+    toast('success', entryHasBoundKey(copy)
+        ? `已复制为「${copy.name}」（已绑定 KEY）`
+        : `已复制为「${copy.name}」（原模板未绑定 KEY）`);
 }
 
 function showFormError(message) {
